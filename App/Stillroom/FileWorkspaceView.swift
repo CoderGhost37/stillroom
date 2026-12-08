@@ -205,8 +205,7 @@ struct FileWorkspaceView: View {
                     Toggle("Storage & Junk (~/Library)", isOn: Binding(
                         get: { controller.includeStorageAndJunk },
                         set: { value in
-                            controller.includeStorageAndJunk = value
-                            controller.rescan()
+                            controller.setIncludeStorageAndJunk(value)
                         }
                     ))
                 }

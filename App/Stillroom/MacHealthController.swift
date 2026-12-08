@@ -155,6 +155,8 @@ final class MacHealthController {
     @ObservationIgnored private var isUpdatingHotkeyToggle = false
     @ObservationIgnored private var hiddenMediaGeneration = 0
     @ObservationIgnored private var hiddenMediaObserver: NSObjectProtocol?
+    @ObservationIgnored private var workspaceScopesObserver: NSObjectProtocol?
+    @ObservationIgnored private var lastCleanupCheckupScopeGeneration: UInt64?
     @ObservationIgnored private let hotkeyRegistrar = MacHealthGlobalHotkey()
 
     private static let menuBarKey = "macHealthMenuBarEnabled"
@@ -194,6 +196,25 @@ final class MacHealthController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.hiddenMediaGeneration += 1
+                self.lastCleanupCheckupScopeGeneration = nil
+                if case .ready = self.cleanupCheckupState {
+                    self.cleanupCheckupState = .notRun
+                }
+            }
+        }
+        workspaceScopesObserver = NotificationCenter.default.addObserver(
+            forName: .stillroomFileWorkspaceScopesDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let senderID = (notification.object as AnyObject?).map(ObjectIdentifier.init)
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let workspace = self.fileWorkspace,
+                      senderID == ObjectIdentifier(workspace) else {
+                    return
+                }
+                self.lastCleanupCheckupScopeGeneration = nil
                 if case .ready = self.cleanupCheckupState {
                     self.cleanupCheckupState = .notRun
                 }
@@ -209,9 +230,18 @@ final class MacHealthController {
         if let hiddenMediaObserver {
             NotificationCenter.default.removeObserver(hiddenMediaObserver)
         }
+        if let workspaceScopesObserver {
+            NotificationCenter.default.removeObserver(workspaceScopesObserver)
+        }
     }
 
     func bindFileWorkspace(_ workspace: FileWorkspaceController) {
+        if fileWorkspace !== workspace {
+            lastCleanupCheckupScopeGeneration = nil
+            if case .ready = cleanupCheckupState {
+                cleanupCheckupState = .notRun
+            }
+        }
         fileWorkspace = workspace
     }
 
@@ -238,7 +268,26 @@ final class MacHealthController {
     }
 
     func openCleanupReview(for category: CleanupCategory) {
-        fileWorkspace?.selectedSection = .cleanup(category)
+        guard let workspace = fileWorkspace else {
+            onOpenFileWorkspaceRequested?()
+            return
+        }
+        let isStaleScope = lastCleanupCheckupScopeGeneration != nil
+            && lastCleanupCheckupScopeGeneration != workspace.scopeConfigurationGeneration
+        let isDisabledStorageCategory = category.isStorageJunkCategory
+            && category != .macOSInstallers
+            && !workspace.includeStorageAndJunk
+        if isStaleScope || isDisabledStorageCategory {
+            lastCleanupCheckupScopeGeneration = nil
+            if case .ready = cleanupCheckupState {
+                cleanupCheckupState = .notRun
+            }
+            statusMessage = "Files & Clean Up scopes changed since the last checkup. Run Full Checkup again to refresh."
+            workspace.selectedSection = .home
+            onOpenFileWorkspaceRequested?()
+            return
+        }
+        workspace.selectedSection = .cleanup(category)
         onOpenFileWorkspaceRequested?()
     }
 
@@ -582,6 +631,7 @@ final class MacHealthController {
     }
 
     private func runExplicitCleanupScan() async -> MacHealthCleanupCheckupState {
+        lastCleanupCheckupScopeGeneration = nil
         guard let workspace = fileWorkspace else {
             return .unavailable(reason: "Files & Clean Up is unavailable in this session.")
         }
@@ -589,10 +639,17 @@ final class MacHealthController {
         let currentScopes = workspace.scopes
         let enabledScopes = currentScopes.filter(\.isEnabled)
         let includeJunk = workspace.includeStorageAndJunk
+        let startScopeGeneration = workspace.scopeConfigurationGeneration
         let home = workspace.homeDirectory
 
         if enabledScopes.isEmpty && !includeJunk {
             return .unavailable(reason: "No file scopes or Storage & Junk locations are enabled in Files & Clean Up.")
+        }
+
+        func scopesChangedMidScan() -> Bool {
+            workspace.scopeConfigurationGeneration != startScopeGeneration
+                || workspace.scopes != currentScopes
+                || workspace.includeStorageAndJunk != includeJunk
         }
 
         let startHiddenGeneration = hiddenMediaGeneration
@@ -625,6 +682,10 @@ final class MacHealthController {
             }.value
             try Task.checkCancellation()
 
+            if scopesChangedMidScan() {
+                return .unavailable(reason: "Files & Clean Up scopes changed during the scan. Run Full Checkup again to refresh.")
+            }
+
             cleanupCheckupState = .running(progress: "Analyzing Clean Up categories…")
             let appDirs = currentScopes
                 .filter { $0.isEnabled && ($0.kind == .applications || $0.kind == .userApplications) }
@@ -647,6 +708,10 @@ final class MacHealthController {
                 return .unavailable(reason: "Hidden media changed during the scan. Run Full Checkup again to refresh.")
             }
 
+            if scopesChangedMidScan() {
+                return .unavailable(reason: "Files & Clean Up scopes changed during the scan. Run Full Checkup again to refresh.")
+            }
+
             let summary = MacHealthCleanupSummaryBuilder.summarize(
                 report: report,
                 scannedScopeNames: enabledScopes.map(\.displayName),
@@ -654,17 +719,12 @@ final class MacHealthController {
                 scannedFileCount: catalogSnapshot.entries.count
             )
 
-            if !workspace.isScanning,
-               workspace.pendingConfirmation == nil,
-               workspace.selectedCleanupItemIDs.isEmpty,
-               workspace.scopes == currentScopes,
-               workspace.includeStorageAndJunk == includeJunk {
-                workspace.catalog = catalogSnapshot
-                workspace.cleanupReport = report
-                if workspace.selectedUninstallPlanID == nil {
-                    workspace.selectedUninstallPlanID = report.uninstallPlans.first?.id
-                }
-            }
+            workspace.applyExternalScanResult(
+                catalog: catalogSnapshot,
+                report: report,
+                expectedScopeGeneration: startScopeGeneration
+            )
+            lastCleanupCheckupScopeGeneration = startScopeGeneration
 
             return .ready(summary)
         } catch is CancellationError {

@@ -60,9 +60,17 @@ struct RootView: View {
             QuickLookHost(bridge: model.quickLook)
                 .frame(width: 0, height: 0)
             LibraryWindowKeyObserver { isKey in
-                model.isLibraryWindowKey = isKey
+                if model.isLibraryWindowKey != isKey {
+                    model.isLibraryWindowKey = isKey
+                }
             }
             .frame(width: 0, height: 0)
+        }
+        .focusedSceneValue(\.focusedLibraryModel, model)
+        .onChange(of: model.canSaveCurrentSearch, initial: true) { _, _ in
+            DispatchQueue.main.async {
+                LibraryMenuSync.refreshSaveSearchMenu()
+            }
         }
         .onChange(of: model.searchText) { _, text in
             model.searchChanged()
@@ -833,27 +841,38 @@ private final class KeyWindowObserverView: NSView {
         super.viewDidMoveToWindow()
         clearObservers()
         guard let window else {
-            onChange?(false)
+            DispatchQueue.main.async { [weak self] in
+                self?.onChange?(false)
+                LibraryMenuSync.refreshSaveSearchMenu()
+            }
             return
         }
         let center = NotificationCenter.default
         tokens.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.onChange?(true)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.onChange?(self.window?.isKeyWindow ?? false)
+                DispatchQueue.main.async {
+                    LibraryMenuSync.refreshSaveSearchMenu()
+                }
             }
         })
         tokens.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.onChange?(false)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.onChange?(self.window?.isKeyWindow ?? false)
+                DispatchQueue.main.async {
+                    LibraryMenuSync.refreshSaveSearchMenu()
+                }
             }
         })
         reportCurrentState()
     }
 
     func reportCurrentState() {
-        let isKey = window?.isKeyWindow ?? false
         DispatchQueue.main.async { [weak self] in
-            self?.onChange?(isKey)
+            guard let self else { return }
+            self.onChange?(self.window?.isKeyWindow ?? false)
         }
     }
 

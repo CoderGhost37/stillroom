@@ -109,9 +109,189 @@ public enum FileWorkspaceUniqueNaming {
     }
 }
 
+public struct CleanupAuthorizedScopePolicy: Equatable, Sendable {
+    /// Directory roots where strict descendants (`path != root && isPath(path, inside: root)`) are authorized for a given category.
+    public var allowedRootsByCategory: [CleanupCategory: [String]]
+    /// Exact normalized item paths authorized for a given category (for example, explicit cache targets or verified uninstall support items).
+    public var allowedExactPathsByCategory: [CleanupCategory: Set<String>]
+
+    public init(
+        allowedRootsByCategory: [CleanupCategory: [String]] = [:],
+        allowedExactPathsByCategory: [CleanupCategory: Set<String>] = [:]
+    ) {
+        self.allowedRootsByCategory = allowedRootsByCategory.mapValues {
+            Array(Set($0.map(FileWorkspacePaths.normalize).filter { !$0.isEmpty })).sorted()
+        }
+        self.allowedExactPathsByCategory = allowedExactPathsByCategory.mapValues {
+            Set($0.map(FileWorkspacePaths.normalize).filter { !$0.isEmpty })
+        }
+    }
+
+    public func isAuthorized(path: String, category: CleanupCategory) -> Bool {
+        let normalized = FileWorkspacePaths.normalize(path)
+        guard !normalized.isEmpty else { return false }
+        if let exactPaths = allowedExactPathsByCategory[category],
+           exactPaths.contains(normalized) {
+            return true
+        }
+        if let roots = allowedRootsByCategory[category],
+           roots.contains(where: { FileWorkspacePaths.isPath(normalized, inside: $0) && normalized != $0 }) {
+            return true
+        }
+        return false
+    }
+
+    /// Derives per-category authorization strictly from the current live scope configuration
+    /// (currently enabled `FileScope`s, current `includeStorageAndJunk`, and — for an App Uninstaller review —
+    /// an uninstall plan whose app bundle is inside a currently enabled scope).
+    /// Never trusts `item.approvedRootPath` from potentially stale cleanup candidates.
+    public static func forLiveConfiguration(
+        homeDirectory: URL,
+        scopes: [FileScope],
+        includeStorageAndJunk: Bool,
+        uninstallPlan: AppUninstallPlan? = nil
+    ) -> CleanupAuthorizedScopePolicy {
+        let normalizedHome = URL(fileURLWithPath: FileWorkspacePaths.normalize(homeDirectory.path), isDirectory: true)
+        let enabledScopeRoots = Array(
+            Set(scopes.filter(\.isEnabled).map { FileWorkspacePaths.normalize($0.rootPath) }.filter { !$0.isEmpty })
+        )
+
+        var rootsByCategory: [CleanupCategory: [String]] = [:]
+        var exactByCategory: [CleanupCategory: Set<String>] = [:]
+
+        for category in [
+            CleanupCategory.manualTrash,
+            .duplicates,
+            .oldScreenshots,
+            .installers,
+            .bigOldVideos,
+            .forgottenDownloads,
+            .unusedApps
+        ] {
+            rootsByCategory[category] = enabledScopeRoots
+        }
+
+        // macOS installers can come from enabled catalog scopes (e.g. fixture folders)
+        // and, when Storage & Junk is enabled, from Applications + ~/Downloads.
+        var macOSInstallerRoots = enabledScopeRoots
+        if includeStorageAndJunk {
+            let enabledAppDirs = scopes
+                .filter { $0.isEnabled && ($0.kind == .applications || $0.kind == .userApplications) }
+                .map { FileWorkspacePaths.normalize($0.rootPath) }
+            if enabledAppDirs.isEmpty {
+                macOSInstallerRoots.append("/Applications")
+                macOSInstallerRoots.append(normalizedHome.appendingPathComponent("Applications", isDirectory: true).path)
+            } else {
+                macOSInstallerRoots.append(contentsOf: enabledAppDirs)
+            }
+            macOSInstallerRoots.append(normalizedHome.appendingPathComponent("Downloads", isDirectory: true).path)
+        }
+        rootsByCategory[.macOSInstallers] = macOSInstallerRoots
+
+        if includeStorageAndJunk {
+            let library = normalizedHome.appendingPathComponent("Library", isDirectory: true)
+            let cachesRoot = library.appendingPathComponent("Caches", isDirectory: true).path
+            let logsRoot = library.appendingPathComponent("Logs", isDirectory: true).path
+
+            let browserTargets = [
+                "Library/Caches/com.apple.Safari",
+                "Library/Containers/com.apple.Safari/Data/Library/Caches",
+                "Library/Caches/Google/Chrome",
+                "Library/Caches/BraveSoftware/Brave-Browser",
+                "Library/Caches/Microsoft Edge",
+                "Library/Caches/company.thebrowser.Browser",
+                "Library/Caches/Firefox",
+                "Library/Caches/ai.perplexity.comet"
+            ].map { FileWorkspacePaths.normalize(normalizedHome.appendingPathComponent($0).path) }
+            exactByCategory[.browserCaches] = Set(browserTargets)
+
+            rootsByCategory[.developerCaches] = [
+                library.appendingPathComponent("Developer/Xcode/DerivedData", isDirectory: true).path
+            ]
+            let developerExactTargets = [
+                "Library/Developer/Xcode/UserData/Previews",
+                "Library/Caches/com.apple.dt.Xcode",
+                "Library/Caches/org.swift.swiftpm",
+                "Library/Caches/CocoaPods",
+                "Library/Caches/Homebrew",
+                "Library/Caches/pip",
+                "Library/Caches/Yarn",
+                ".npm/_cacache"
+            ].map { FileWorkspacePaths.normalize(normalizedHome.appendingPathComponent($0).path) }
+            exactByCategory[.developerCaches] = Set(developerExactTargets)
+
+            rootsByCategory[.userCaches] = [cachesRoot]
+            rootsByCategory[.logs] = [logsRoot]
+            rootsByCategory[.deviceBackupsAndSoftware] = [
+                library.appendingPathComponent("Application Support/MobileSync/Backup", isDirectory: true).path,
+                library.appendingPathComponent("iTunes/iPhone Software Updates", isDirectory: true).path,
+                library.appendingPathComponent("iTunes/iPad Software Updates", isDirectory: true).path
+            ]
+            rootsByCategory[.mailDownloads] = [
+                library.appendingPathComponent("Containers/com.apple.mail/Data/Library/Mail Downloads", isDirectory: true).path,
+                library.appendingPathComponent("Mail Downloads", isDirectory: true).path
+            ]
+            rootsByCategory[.orphanedAppData] = [
+                library.appendingPathComponent("Application Support", isDirectory: true).path,
+                library.appendingPathComponent("Saved Application State", isDirectory: true).path,
+                library.appendingPathComponent("HTTPStorages", isDirectory: true).path
+            ]
+        }
+
+        // App Uninstaller: app bundle must reside inside a currently enabled scope.
+        // Its verified owned Library support items are authorized only while that app's scope remains enabled.
+        rootsByCategory[.appUninstall] = enabledScopeRoots
+        if let plan = uninstallPlan, plan.appItem.category == .appUninstall {
+            let appPath = FileWorkspacePaths.normalize(plan.appItem.path)
+            let appAuthorized = enabledScopeRoots.contains { root in
+                FileWorkspacePaths.isPath(appPath, inside: root) && appPath != root
+            }
+            if appAuthorized {
+                let library = normalizedHome.appendingPathComponent("Library", isDirectory: true)
+                let ownedSupportRoots = Set([
+                    "Application Support",
+                    "Preferences",
+                    "Containers",
+                    "Caches",
+                    "Saved Application State",
+                    "HTTPStorages",
+                    "WebKit",
+                    "Logs"
+                ].map { FileWorkspacePaths.normalize(library.appendingPathComponent($0, isDirectory: true).path) })
+
+                let expectedBundleID = plan.appItem.ownerBundleIdentifier?.lowercased()
+                var authorizedSupportPaths: Set<String> = []
+                for associated in plan.associatedItems where associated.category == .appUninstall {
+                    if let expectedBundleID, !expectedBundleID.isEmpty,
+                       associated.ownerBundleIdentifier?.lowercased() != expectedBundleID {
+                        continue
+                    }
+                    let itemPath = FileWorkspacePaths.normalize(associated.path)
+                    let parentPath = FileWorkspacePaths.normalize((itemPath as NSString).deletingLastPathComponent)
+                    let declaredRoot = FileWorkspacePaths.normalize(associated.approvedRootPath)
+                    if ownedSupportRoots.contains(parentPath),
+                       parentPath == declaredRoot,
+                       itemPath != parentPath {
+                        authorizedSupportPaths.insert(itemPath)
+                    }
+                }
+                if !authorizedSupportPaths.isEmpty {
+                    exactByCategory[.appUninstall] = authorizedSupportPaths
+                }
+            }
+        }
+
+        return CleanupAuthorizedScopePolicy(
+            allowedRootsByCategory: rootsByCategory,
+            allowedExactPathsByCategory: exactByCategory
+        )
+    }
+}
+
 public struct CleanupValidationContext: Sendable {
     public var homeDirectory: URL
     public var approvedRoots: [String]
+    public var authorizedScopePolicy: CleanupAuthorizedScopePolicy?
     public var hiddenFilePaths: Set<String>
     public var hiddenIndexUnavailable: Bool
     public var runningApps: RunningAppSnapshot
@@ -125,6 +305,7 @@ public struct CleanupValidationContext: Sendable {
     public init(
         homeDirectory: URL,
         approvedRoots: [String],
+        authorizedScopePolicy: CleanupAuthorizedScopePolicy? = nil,
         hiddenFilePaths: Set<String> = [],
         hiddenIndexUnavailable: Bool = false,
         runningApps: RunningAppSnapshot = .empty,
@@ -137,6 +318,7 @@ public struct CleanupValidationContext: Sendable {
     ) {
         self.homeDirectory = URL(fileURLWithPath: FileWorkspacePaths.normalize(homeDirectory.path), isDirectory: true)
         self.approvedRoots = approvedRoots.map(FileWorkspacePaths.normalize).filter { !$0.isEmpty }
+        self.authorizedScopePolicy = authorizedScopePolicy
         self.hiddenFilePaths = Set(hiddenFilePaths.flatMap { path in
             let normalized = FileWorkspacePaths.normalize(path)
             let canonical = FileWorkspacePaths.canonicalPath(path)
@@ -183,10 +365,19 @@ public enum CleanupSafetyValidator {
         let approvedRoot = FileWorkspacePaths.normalize(item.approvedRootPath)
         let homePath = FileWorkspacePaths.normalize(context.homeDirectory.path)
 
+        let isAuthorizedByContext: Bool
+        if let scopePolicy = context.authorizedScopePolicy {
+            isAuthorizedByContext = scopePolicy.isAuthorized(path: path, category: item.category)
+        } else {
+            isAuthorizedByContext = context.approvedRoots.contains(where: {
+                FileWorkspacePaths.isPath(path, inside: $0) && path != $0
+            })
+        }
+
         guard !path.isEmpty,
               FileWorkspacePaths.isPath(path, inside: approvedRoot),
               path != approvedRoot,
-              context.approvedRoots.contains(where: { FileWorkspacePaths.isPath(path, inside: $0) }) else {
+              isAuthorizedByContext else {
             return CleanupValidationResult(item: item, block: .unknownSource)
         }
 
@@ -847,20 +1038,108 @@ public struct FileWorkspacePersistedState: Codable, Equatable, Sendable {
     public var pinnedFolders: [PinnedFolder]
     public var customScopes: [FileScope]
     public var disabledScopeIDs: [String]
+    public var includeStorageAndJunk: Bool
 
     public init(
         savedQueries: [FileWorkspaceSavedQuery] = [],
         pinnedFolders: [PinnedFolder] = [],
         customScopes: [FileScope] = [],
-        disabledScopeIDs: [String] = []
+        disabledScopeIDs: [String] = [],
+        includeStorageAndJunk: Bool = true
     ) {
         self.savedQueries = savedQueries
         self.pinnedFolders = pinnedFolders
         self.customScopes = customScopes
         self.disabledScopeIDs = disabledScopeIDs
+        self.includeStorageAndJunk = includeStorageAndJunk
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case savedQueries
+        case pinnedFolders
+        case customScopes
+        case disabledScopeIDs
+        case includeStorageAndJunk
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.savedQueries = try container.decodeIfPresent([FileWorkspaceSavedQuery].self, forKey: .savedQueries) ?? []
+        self.pinnedFolders = try container.decodeIfPresent([PinnedFolder].self, forKey: .pinnedFolders) ?? []
+        self.customScopes = try container.decodeIfPresent([FileScope].self, forKey: .customScopes) ?? []
+        self.disabledScopeIDs = try container.decodeIfPresent([String].self, forKey: .disabledScopeIDs) ?? []
+        self.includeStorageAndJunk = try container.decodeIfPresent(Bool.self, forKey: .includeStorageAndJunk) ?? true
     }
 
     public static let empty = FileWorkspacePersistedState()
+}
+
+public struct FileWorkspaceScopeConfiguration: Equatable, Sendable {
+    public var scopes: [FileScope]
+    public var includeStorageAndJunk: Bool
+
+    public init(scopes: [FileScope], includeStorageAndJunk: Bool) {
+        self.scopes = scopes
+        self.includeStorageAndJunk = includeStorageAndJunk
+    }
+
+    public static func restored(
+        from persisted: FileWorkspacePersistedState,
+        homeDirectory: URL,
+        applicationsDirectory: URL = URL(fileURLWithPath: "/Applications", isDirectory: true),
+        includeSystemApplications: Bool = true
+    ) -> FileWorkspaceScopeConfiguration {
+        let disabled = Set(persisted.disabledScopeIDs)
+        var built = FileScope.defaultUserScopes(
+            homeDirectory: homeDirectory,
+            applicationsDirectory: applicationsDirectory,
+            includeSystemApplications: includeSystemApplications
+        )
+        for index in built.indices {
+            if disabled.contains(built[index].id) {
+                built[index].isEnabled = false
+            }
+        }
+        for custom in persisted.customScopes {
+            if !built.contains(where: { $0.rootPath == custom.rootPath }) {
+                var item = custom
+                item.isEnabled = !disabled.contains(custom.id)
+                built.append(item)
+            }
+        }
+        return FileWorkspaceScopeConfiguration(
+            scopes: built,
+            includeStorageAndJunk: persisted.includeStorageAndJunk
+        )
+    }
+
+    public mutating func registerCustomScope(url: URL, exclusive: Bool) {
+        let custom = FileScope.custom(url: url)
+        if exclusive {
+            for index in scopes.indices {
+                scopes[index].isEnabled = false
+            }
+            includeStorageAndJunk = false
+        }
+        if let existing = scopes.firstIndex(where: { $0.rootPath == custom.rootPath }) {
+            scopes[existing].isEnabled = true
+        } else {
+            scopes.append(custom)
+        }
+    }
+
+    public func persistedState(
+        savedQueries: [FileWorkspaceSavedQuery] = [],
+        pinnedFolders: [PinnedFolder] = []
+    ) -> FileWorkspacePersistedState {
+        FileWorkspacePersistedState(
+            savedQueries: savedQueries,
+            pinnedFolders: pinnedFolders,
+            customScopes: scopes.filter(\.isCustom),
+            disabledScopeIDs: scopes.filter { !$0.isEnabled }.map(\.id),
+            includeStorageAndJunk: includeStorageAndJunk
+        )
+    }
 }
 
 public struct FileWorkspaceStateStore: Sendable {

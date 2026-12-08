@@ -12,6 +12,7 @@ import Vision
 
 extension Notification.Name {
     static let stillroomHiddenMediaDidChange = Notification.Name("Stillroom.hiddenMediaDidChange")
+    static let stillroomFileWorkspaceScopesDidChange = Notification.Name("Stillroom.fileWorkspaceScopesDidChange")
 }
 
 enum FileWorkspaceScene {
@@ -50,6 +51,8 @@ struct CleanupConfirmationDraft: Identifiable {
     var requestedItems: [CleanupItem]
     var validations: [CleanupValidationResult]
     var duplicateKeepersByCohortID: [String: CleanupItem]
+    var uninstallPlan: AppUninstallPlan? = nil
+    var scopeConfigurationGeneration: UInt64 = 0
 
     var allowedItems: [CleanupItem] {
         validations.filter(\.isAllowed).map(\.item)
@@ -277,8 +280,9 @@ final class FileWorkspaceController {
     private let executor: CleanupExecutor
 
     var selectedSection: FileWorkspaceSection = .home
-    var scopes: [FileScope] = []
-    var includeStorageAndJunk = true
+    private(set) var scopes: [FileScope] = []
+    private(set) var includeStorageAndJunk = true
+    private(set) var scopeConfigurationGeneration: UInt64 = 0
     var catalog: DiskCatalogSnapshot = .empty
     var cleanupReport: CleanupAnalysisReport = .empty
     var receipts: [CleanupReceipt] = []
@@ -315,6 +319,7 @@ final class FileWorkspaceController {
     let audioPlayer = FileWorkspaceAudioPlayer()
 
     private var scanTask: Task<Void, Never>?
+    private var activeScanGeneration: UInt64 = 0
     private var didBootstrap = false
     private var hiddenObserver: NotificationObserverToken?
 
@@ -425,6 +430,9 @@ final class FileWorkspaceController {
 
     func rescan() {
         scanTask?.cancel()
+        activeScanGeneration &+= 1
+        let scanGeneration = activeScanGeneration
+        let scopeGeneration = scopeConfigurationGeneration
         isScanning = true
         scanProgressText = "Preparing scan…"
         let currentScopes = scopes
@@ -434,6 +442,11 @@ final class FileWorkspaceController {
         scanTask = Task { [weak self] in
             guard let self else { return }
             let hiddenState = self.loadHiddenMediaState()
+            guard !Task.isCancelled,
+                  self.activeScanGeneration == scanGeneration,
+                  self.scopeConfigurationGeneration == scopeGeneration else {
+                return
+            }
             let hiddenPaths: Set<String>
             switch hiddenState {
             case .absent:
@@ -446,6 +459,7 @@ final class FileWorkspaceController {
                 self.cleanupReport = .empty
                 self.selectedEntryID = nil
                 self.selectedCleanupItemIDs = []
+                self.selectedUninstallPlanID = nil
                 self.pendingConfirmation = nil
                 self.audioPlayer.stop()
                 self.dismissQuickLookIfVisible()
@@ -456,17 +470,31 @@ final class FileWorkspaceController {
             }
             let runningApps = self.captureRunningApps()
             do {
-                let snapshot = try await Task.detached(priority: .utility) {
+                let scanJob = Task.detached(priority: .utility) {
                     try await DiskCatalogScanner.scan(
                         scopes: currentScopes,
                         options: DiskCatalogOptions(hiddenFilePaths: hiddenPaths)
                     ) { progress in
                         Task { @MainActor [weak self] in
-                            self?.scanProgressText = "Scanning \(progress.currentScope) (\(progress.scannedFiles) files)…"
+                            guard let self,
+                                  self.activeScanGeneration == scanGeneration,
+                                  self.scopeConfigurationGeneration == scopeGeneration else {
+                                return
+                            }
+                            self.scanProgressText = "Scanning \(progress.currentScope) (\(progress.scannedFiles) files)…"
                         }
                     }
-                }.value
+                }
+                let snapshot = try await withTaskCancellationHandler {
+                    try await scanJob.value
+                } onCancel: {
+                    scanJob.cancel()
+                }
                 try Task.checkCancellation()
+                guard self.activeScanGeneration == scanGeneration,
+                      self.scopeConfigurationGeneration == scopeGeneration else {
+                    return
+                }
 
                 self.scanProgressText = "Analyzing Clean Up categories…"
                 let appDirs = currentScopes
@@ -482,27 +510,60 @@ final class FileWorkspaceController {
                     thresholds: .standard,
                     includeStorageAndJunk: includeJunk
                 )
-                let report = try await Task.detached(priority: .utility) {
+                let analyzeJob = Task.detached(priority: .utility) {
                     try await CleanupAnalyzer.analyze(snapshot: snapshot, environment: environment)
-                }.value
+                }
+                let report = try await withTaskCancellationHandler {
+                    try await analyzeJob.value
+                } onCancel: {
+                    analyzeJob.cancel()
+                }
                 try Task.checkCancellation()
+                guard self.activeScanGeneration == scanGeneration,
+                      self.scopeConfigurationGeneration == scopeGeneration else {
+                    return
+                }
 
                 self.catalog = snapshot
                 self.cleanupReport = report
                 self.selectedCleanupItemIDs = []
                 self.isScanning = false
                 self.scanProgressText = ""
-                if self.selectedUninstallPlanID == nil {
+                if self.selectedUninstallPlanID == nil
+                    || !report.uninstallPlans.contains(where: { $0.id == self.selectedUninstallPlanID }) {
                     self.selectedUninstallPlanID = report.uninstallPlans.first?.id
                 }
             } catch is CancellationError {
-                self.isScanning = false
-                self.scanProgressText = ""
+                if self.activeScanGeneration == scanGeneration {
+                    self.isScanning = false
+                    self.scanProgressText = ""
+                }
             } catch {
-                self.isScanning = false
-                self.scanProgressText = ""
-                self.statusMessage = "Scan stopped: \(error.localizedDescription)"
+                if self.activeScanGeneration == scanGeneration {
+                    self.isScanning = false
+                    self.scanProgressText = ""
+                    self.statusMessage = "Scan stopped: \(error.localizedDescription)"
+                }
             }
+        }
+    }
+
+    func applyExternalScanResult(
+        catalog snapshot: DiskCatalogSnapshot,
+        report: CleanupAnalysisReport,
+        expectedScopeGeneration: UInt64
+    ) {
+        guard !isScanning,
+              pendingConfirmation == nil,
+              selectedCleanupItemIDs.isEmpty,
+              scopeConfigurationGeneration == expectedScopeGeneration else {
+            return
+        }
+        catalog = snapshot
+        cleanupReport = report
+        if selectedUninstallPlanID == nil
+            || !report.uninstallPlans.contains(where: { $0.id == selectedUninstallPlanID }) {
+            selectedUninstallPlanID = report.uninstallPlans.first?.id
         }
     }
 
@@ -563,6 +624,15 @@ final class FileWorkspaceController {
     func toggleScope(_ scopeID: String) {
         guard let index = scopes.firstIndex(where: { $0.id == scopeID }) else { return }
         scopes[index].isEnabled.toggle()
+        invalidateForScopeChange()
+        persistState()
+        rescan()
+    }
+
+    func setIncludeStorageAndJunk(_ enabled: Bool) {
+        guard includeStorageAndJunk != enabled else { return }
+        includeStorageAndJunk = enabled
+        invalidateForScopeChange()
         persistState()
         rescan()
     }
@@ -598,24 +668,19 @@ final class FileWorkspaceController {
     }
 
     func registerCustomScope(url: URL, exclusive: Bool) {
-        let custom = FileScope.custom(url: url)
-        if exclusive {
-            for index in scopes.indices {
-                scopes[index].isEnabled = false
-            }
-            includeStorageAndJunk = false
-        }
-        if let existing = scopes.firstIndex(where: { $0.rootPath == custom.rootPath }) {
-            scopes[existing].isEnabled = true
-        } else {
-            scopes.append(custom)
-        }
+        var config = FileWorkspaceScopeConfiguration(scopes: scopes, includeStorageAndJunk: includeStorageAndJunk)
+        config.registerCustomScope(url: url, exclusive: exclusive)
+        scopes = config.scopes
+        includeStorageAndJunk = config.includeStorageAndJunk
+        invalidateForScopeChange()
         persistState()
         rescan()
     }
 
     func removeCustomScope(_ scopeID: String) {
-        scopes.removeAll { $0.id == scopeID && $0.isCustom }
+        guard let index = scopes.firstIndex(where: { $0.id == scopeID && $0.isCustom }) else { return }
+        scopes.remove(at: index)
+        invalidateForScopeChange()
         persistState()
         rescan()
     }
@@ -625,8 +690,34 @@ final class FileWorkspaceController {
             scopes[index].isEnabled = !scopes[index].isCustom
         }
         includeStorageAndJunk = true
+        invalidateForScopeChange()
         persistState()
         rescan()
+    }
+
+    private func invalidateForScopeChange() {
+        scopeConfigurationGeneration &+= 1
+        activeScanGeneration &+= 1
+        scanTask?.cancel()
+        scanTask = nil
+        isScanning = false
+        scanProgressText = ""
+
+        let hadPendingConfirmation = pendingConfirmation != nil
+        pendingConfirmation = nil
+        selectedCleanupItemIDs = []
+        selectedEntryID = nil
+        selectedUninstallPlanID = nil
+        catalog = .empty
+        cleanupReport = .empty
+        audioPlayer.stop()
+        dismissQuickLookIfVisible()
+
+        if hadPendingConfirmation {
+            statusMessage = "Pending cleanup was cancelled because scan scopes changed."
+        }
+
+        NotificationCenter.default.post(name: .stillroomFileWorkspaceScopesDidChange, object: self)
     }
 
     // MARK: - Pin Folders & Saved Searches
@@ -799,7 +890,9 @@ final class FileWorkspaceController {
             title: "Move \(entry.name) to Trash",
             requestedItems: [item],
             validations: validations,
-            duplicateKeepersByCohortID: [:]
+            duplicateKeepersByCohortID: [:],
+            uninstallPlan: nil,
+            scopeConfigurationGeneration: scopeConfigurationGeneration
         )
     }
 
@@ -817,30 +910,43 @@ final class FileWorkspaceController {
             title: "Clean Up \(category.title)",
             requestedItems: chosen,
             validations: validations,
-            duplicateKeepersByCohortID: keepers
+            duplicateKeepersByCohortID: keepers,
+            uninstallPlan: nil,
+            scopeConfigurationGeneration: scopeConfigurationGeneration
         )
     }
 
     func prepareUninstallConfirmation(for plan: AppUninstallPlan, selectedItemIDs: Set<String>) {
         let chosen = plan.allItems.filter { selectedItemIDs.contains($0.id) && $0.isEligible }
         guard !chosen.isEmpty else { return }
-        let context = makeLiveValidationContext(selectedItems: chosen, duplicateKeepersByCohortID: [:])
+        let context = makeLiveValidationContext(
+            selectedItems: chosen,
+            duplicateKeepersByCohortID: [:],
+            uninstallPlan: plan
+        )
         let validations = CleanupSafetyValidator.validateAll(items: chosen, context: context)
         pendingConfirmation = CleanupConfirmationDraft(
             category: .appUninstall,
             title: "Uninstall \(plan.appName)",
             requestedItems: chosen,
             validations: validations,
-            duplicateKeepersByCohortID: [:]
+            duplicateKeepersByCohortID: [:],
+            uninstallPlan: plan,
+            scopeConfigurationGeneration: scopeConfigurationGeneration
         )
     }
 
     func confirmPendingCleanup() {
         guard let draft = pendingConfirmation else { return }
         pendingConfirmation = nil
+        guard draft.scopeConfigurationGeneration == scopeConfigurationGeneration else {
+            statusMessage = "Pending cleanup was cancelled because scan scopes changed. Review updated results before confirming."
+            return
+        }
         let context = makeLiveValidationContext(
             selectedItems: draft.allowedItems,
-            duplicateKeepersByCohortID: draft.duplicateKeepersByCohortID
+            duplicateKeepersByCohortID: draft.duplicateKeepersByCohortID,
+            uninstallPlan: draft.uninstallPlan
         )
         do {
             let receipt = try executor.executeConfirmed(
@@ -944,10 +1050,16 @@ final class FileWorkspaceController {
 
     private func makeLiveValidationContext(
         selectedItems: [CleanupItem],
-        duplicateKeepersByCohortID: [String: CleanupItem]
+        duplicateKeepersByCohortID: [String: CleanupItem],
+        uninstallPlan: AppUninstallPlan? = nil
     ) -> CleanupValidationContext {
-        var approvedRoots = scopes.filter(\.isEnabled).map(\.rootPath)
-        approvedRoots.append(contentsOf: selectedItems.map(\.approvedRootPath))
+        let enabledRoots = scopes.filter(\.isEnabled).map(\.rootPath)
+        let scopePolicy = CleanupAuthorizedScopePolicy.forLiveConfiguration(
+            homeDirectory: homeDirectory,
+            scopes: scopes,
+            includeStorageAndJunk: includeStorageAndJunk,
+            uninstallPlan: uninstallPlan
+        )
         let hiddenState = loadHiddenMediaState()
         let hiddenPaths: Set<String>
         let hiddenUnavailable: Bool
@@ -964,7 +1076,8 @@ final class FileWorkspaceController {
         }
         return CleanupValidationContext(
             homeDirectory: homeDirectory,
-            approvedRoots: Array(Set(approvedRoots)),
+            approvedRoots: Array(Set(enabledRoots)),
+            authorizedScopePolicy: scopePolicy,
             hiddenFilePaths: hiddenPaths,
             hiddenIndexUnavailable: hiddenUnavailable,
             runningApps: captureRunningApps(),
@@ -1036,32 +1149,16 @@ final class FileWorkspaceController {
 
     private func loadPersistedState() {
         let persisted = stateStore.load()
-        let disabled = Set(persisted.disabledScopeIDs)
-        var built = FileScope.defaultUserScopes(homeDirectory: homeDirectory)
-        for index in built.indices {
-            if disabled.contains(built[index].id) {
-                built[index].isEnabled = false
-            }
-        }
-        for custom in persisted.customScopes {
-            if !built.contains(where: { $0.rootPath == custom.rootPath }) {
-                var item = custom
-                item.isEnabled = !disabled.contains(custom.id)
-                built.append(item)
-            }
-        }
-        scopes = built
+        let restored = FileWorkspaceScopeConfiguration.restored(from: persisted, homeDirectory: homeDirectory)
+        scopes = restored.scopes
+        includeStorageAndJunk = restored.includeStorageAndJunk
         savedQueries = persisted.savedQueries
         pinnedFolders = persisted.pinnedFolders
     }
 
     private func persistState() {
-        let state = FileWorkspacePersistedState(
-            savedQueries: savedQueries,
-            pinnedFolders: pinnedFolders,
-            customScopes: scopes.filter(\.isCustom),
-            disabledScopeIDs: scopes.filter { !$0.isEnabled }.map(\.id)
-        )
+        let config = FileWorkspaceScopeConfiguration(scopes: scopes, includeStorageAndJunk: includeStorageAndJunk)
+        let state = config.persistedState(savedQueries: savedQueries, pinnedFolders: pinnedFolders)
         try? stateStore.save(state)
     }
 

@@ -636,10 +636,51 @@ final class FileWorkspaceTests: XCTestCase {
             savedQueries: [FileWorkspaceSavedQuery(name: "Large Videos", queryText: "videos over 100 MB")],
             pinnedFolders: [PinnedFolder(path: fixtureRoot.path, displayName: "Fixture")],
             customScopes: [FileScope.custom(url: fixtureRoot)],
-            disabledScopeIDs: ["scope.music"]
+            disabledScopeIDs: ["scope.music"],
+            includeStorageAndJunk: false
         )
         try store.save(state)
         XCTAssertEqual(store.load(), state)
+        XCTAssertFalse(store.load().includeStorageAndJunk)
+
+        // Legacy persisted JSON without `includeStorageAndJunk` must decode cleanly and default to true.
+        let legacyJSON = """
+        {
+          "customScopes": [],
+          "disabledScopeIDs": ["scope.music"],
+          "pinnedFolders": [],
+          "savedQueries": []
+        }
+        """
+        let legacyURL = fixtureRoot.appendingPathComponent("legacy-state.json")
+        try Data(legacyJSON.utf8).write(to: legacyURL)
+        let decodedLegacy = FileWorkspaceStateStore(fileURL: legacyURL).load()
+        XCTAssertEqual(decodedLegacy.disabledScopeIDs, ["scope.music"])
+        XCTAssertTrue(decodedLegacy.includeStorageAndJunk)
+
+        // Exclusive custom fixture folder must persist includeStorageAndJunk == false across a fresh store/config.
+        let exclusiveDir = fixtureRoot.appendingPathComponent("ExclusiveFixture", isDirectory: true)
+        try FileManager.default.createDirectory(at: exclusiveDir, withIntermediateDirectories: true)
+        let fixtureStore = FileWorkspaceStateStore.defaultStore(homeDirectory: fixtureRoot)
+        var config = FileWorkspaceScopeConfiguration.restored(
+            from: fixtureStore.load(),
+            homeDirectory: fixtureRoot,
+            includeSystemApplications: false
+        )
+        XCTAssertTrue(config.includeStorageAndJunk)
+        config.registerCustomScope(url: exclusiveDir, exclusive: true)
+        XCTAssertFalse(config.includeStorageAndJunk)
+        try fixtureStore.save(config.persistedState())
+
+        let reloadedStore = FileWorkspaceStateStore.defaultStore(homeDirectory: fixtureRoot)
+        let reloaded = FileWorkspaceScopeConfiguration.restored(
+            from: reloadedStore.load(),
+            homeDirectory: fixtureRoot,
+            includeSystemApplications: false
+        )
+        XCTAssertFalse(reloaded.includeStorageAndJunk)
+        let enabledRoots = reloaded.scopes.filter(\.isEnabled).map(\.rootPath)
+        XCTAssertEqual(enabledRoots, [FileWorkspacePaths.normalize(exclusiveDir.path)])
     }
 
     func testFailClosedWhenHiddenIndexUnavailable() throws {
@@ -865,6 +906,225 @@ final class FileWorkspaceTests: XCTestCase {
         )
         let missingReport = try await CleanupAnalyzer.analyze(snapshot: .empty, environment: missingAppsEnv, now: now, calendar: cal)
         XCTAssertTrue(missingReport.items(for: .orphanedAppData).isEmpty)
+    }
+
+    func testLiveScopeAuthorizationBlocksRevokedFolderAndDisabledStorageAndJunk() throws {
+        let docs = fixtureRoot.appendingPathComponent("Documents", isDirectory: true)
+        let downloads = fixtureRoot.appendingPathComponent("Downloads", isDirectory: true)
+        let exclusiveFixture = fixtureRoot.appendingPathComponent("ExclusiveFixture", isDirectory: true)
+        let library = fixtureRoot.appendingPathComponent("Library", isDirectory: true)
+        let trashDir = fixtureRoot.appendingPathComponent("FixtureTrash", isDirectory: true)
+        let holdingDir = fixtureRoot.appendingPathComponent("Holding", isDirectory: true)
+        let receiptsDir = fixtureRoot.appendingPathComponent("Receipts", isDirectory: true)
+        for dir in [docs, downloads, exclusiveFixture, trashDir, holdingDir, receiptsDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        let ordinaryFile = docs.appendingPathComponent("ordinary.txt")
+        try Data("ordinary-doc".utf8).write(to: ordinaryFile)
+        let forgottenDownload = downloads.appendingPathComponent("stale-download.zip")
+        try Data("stale-zip".utf8).write(to: forgottenDownload)
+        let fixtureInstaller = exclusiveFixture.appendingPathComponent("Install macOS Sequoia.app", isDirectory: true)
+        try writeFixtureFile(fixtureInstaller.appendingPathComponent("Contents/Info.plist"), size: 512)
+        let downloadsMacInstaller = downloads.appendingPathComponent("Install macOS Sonoma.app", isDirectory: true)
+        try writeFixtureFile(downloadsMacInstaller.appendingPathComponent("Contents/Info.plist"), size: 512)
+
+        let userCacheDir = library.appendingPathComponent("Caches/com.example.widget", isDirectory: true)
+        try writeFixtureFile(userCacheDir.appendingPathComponent("cache.dat"), size: 2048)
+        let chromeCacheDir = library.appendingPathComponent("Caches/Google/Chrome", isDirectory: true)
+        try writeFixtureFile(chromeCacheDir.appendingPathComponent("data_0"), size: 4096)
+        let logDir = library.appendingPathComponent("Logs/com.example.widget", isDirectory: true)
+        try writeFixtureFile(logDir.appendingPathComponent("run.log"), size: 1024)
+
+        let docsScope = FileScope(id: "scope.documents", kind: .documents, displayName: "Documents", rootPath: docs.path, isEnabled: true)
+        let downloadsScope = FileScope(id: "scope.downloads", kind: .downloads, displayName: "Downloads", rootPath: downloads.path, isEnabled: true)
+        let fixtureScope = FileScope.custom(url: exclusiveFixture)
+
+        let ordinaryItem = makeTestCleanupItem(url: ordinaryFile, approvedRoot: docs, category: .manualTrash)
+        let forgottenItem = makeTestCleanupItem(url: forgottenDownload, approvedRoot: downloads, category: .forgottenDownloads)
+        let fixtureMacInstallerItem = makeTestCleanupItem(url: fixtureInstaller, approvedRoot: exclusiveFixture, category: .macOSInstallers, isDirectory: true)
+        let downloadsMacInstallerItem = makeTestCleanupItem(url: downloadsMacInstaller, approvedRoot: downloads, category: .macOSInstallers, isDirectory: true)
+        let userCacheItem = makeTestCleanupItem(url: userCacheDir, approvedRoot: library.appendingPathComponent("Caches"), category: .userCaches, isDirectory: true)
+        let chromeCacheItem = makeTestCleanupItem(url: chromeCacheDir, approvedRoot: library.appendingPathComponent("Caches/Google"), category: .browserCaches, isDirectory: true)
+        let logItem = makeTestCleanupItem(url: logDir, approvedRoot: library.appendingPathComponent("Logs"), category: .logs, isDirectory: true)
+
+        // 1. Active configuration authorizes enabled scope items and Storage & Junk items.
+        let activeScopes = [docsScope, downloadsScope, fixtureScope]
+        let activePolicy = CleanupAuthorizedScopePolicy.forLiveConfiguration(
+            homeDirectory: fixtureRoot,
+            scopes: activeScopes,
+            includeStorageAndJunk: true
+        )
+        let activeContext = CleanupValidationContext(
+            homeDirectory: fixtureRoot,
+            approvedRoots: activeScopes.filter(\.isEnabled).map(\.rootPath),
+            authorizedScopePolicy: activePolicy
+        )
+        XCTAssertNil(CleanupSafetyValidator.validate(item: ordinaryItem, context: activeContext).block)
+        XCTAssertNil(CleanupSafetyValidator.validate(item: userCacheItem, context: activeContext).block)
+        XCTAssertNil(CleanupSafetyValidator.validate(item: chromeCacheItem, context: activeContext).block)
+        XCTAssertNil(CleanupSafetyValidator.validate(item: logItem, context: activeContext).block)
+        XCTAssertNil(CleanupSafetyValidator.validate(item: downloadsMacInstallerItem, context: activeContext).block)
+
+        // 2. Revoking Documents and disabling Storage & Junk (e.g., exclusive fixture mode) MUST block stale items,
+        //    even though each stale item still carries its original approvedRootPath.
+        var revokedDocs = docsScope
+        revokedDocs.isEnabled = false
+        var revokedDownloads = downloadsScope
+        revokedDownloads.isEnabled = false
+        let exclusiveScopes = [revokedDocs, revokedDownloads, fixtureScope]
+        let revokedPolicy = CleanupAuthorizedScopePolicy.forLiveConfiguration(
+            homeDirectory: fixtureRoot,
+            scopes: exclusiveScopes,
+            includeStorageAndJunk: false
+        )
+        let revokedContext = CleanupValidationContext(
+            homeDirectory: fixtureRoot,
+            approvedRoots: exclusiveScopes.filter(\.isEnabled).map(\.rootPath),
+            authorizedScopePolicy: revokedPolicy
+        )
+
+        XCTAssertEqual(CleanupSafetyValidator.validate(item: ordinaryItem, context: revokedContext).block, .unknownSource)
+        XCTAssertEqual(CleanupSafetyValidator.validate(item: userCacheItem, context: revokedContext).block, .unknownSource)
+        XCTAssertEqual(CleanupSafetyValidator.validate(item: chromeCacheItem, context: revokedContext).block, .unknownSource)
+        XCTAssertEqual(CleanupSafetyValidator.validate(item: logItem, context: revokedContext).block, .unknownSource)
+        XCTAssertEqual(CleanupSafetyValidator.validate(item: downloadsMacInstallerItem, context: revokedContext).block, .unknownSource)
+        // macOS installer inside the enabled exclusive fixture scope remains authorized!
+        XCTAssertNil(CleanupSafetyValidator.validate(item: fixtureMacInstallerItem, context: revokedContext).block)
+
+        let executor = CleanupExecutor(
+            trashMover: DirectoryTrashMover(trashDirectory: trashDir),
+            holdingDirectory: holdingDir,
+            receiptStore: CleanupReceiptStore(receiptsDirectory: receiptsDir)
+        )
+        let blockedReceipt = try executor.executeConfirmed(
+            items: [ordinaryItem, userCacheItem, chromeCacheItem, logItem],
+            category: .manualTrash,
+            title: "Stale Review After Scope Revocation",
+            context: revokedContext
+        )
+        XCTAssertEqual(blockedReceipt.movedCount, 0)
+        XCTAssertTrue(blockedReceipt.items.allSatisfy { $0.status == .blocked })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ordinaryFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: userCacheDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: chromeCacheDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logDir.path))
+
+        // 3. Category isolation: enabling Storage & Junk while Downloads scope is disabled must NOT authorize forgottenDownloads in Downloads.
+        let junkOnlyPolicy = CleanupAuthorizedScopePolicy.forLiveConfiguration(
+            homeDirectory: fixtureRoot,
+            scopes: [revokedDocs, revokedDownloads, fixtureScope],
+            includeStorageAndJunk: true
+        )
+        let junkOnlyContext = CleanupValidationContext(
+            homeDirectory: fixtureRoot,
+            approvedRoots: [fixtureScope.rootPath],
+            authorizedScopePolicy: junkOnlyPolicy
+        )
+        XCTAssertEqual(CleanupSafetyValidator.validate(item: forgottenItem, context: junkOnlyContext).block, .unknownSource)
+        XCTAssertNil(CleanupSafetyValidator.validate(item: userCacheItem, context: junkOnlyContext).block)
+
+        // Executing a valid Storage & Junk item when Storage & Junk is enabled succeeds.
+        let junkReceipt = try executor.executeConfirmed(
+            items: [userCacheItem],
+            category: .userCaches,
+            title: "Valid User Cache",
+            context: junkOnlyContext
+        )
+        XCTAssertEqual(junkReceipt.movedCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: userCacheDir.path))
+    }
+
+    func testLiveScopeAuthorizationRetainsValidAppUninstallSupportAndBlocksRevokedAppScope() async throws {
+        let apps = fixtureRoot.appendingPathComponent("Applications", isDirectory: true)
+        let library = fixtureRoot.appendingPathComponent("Library", isDirectory: true)
+        let trashDir = fixtureRoot.appendingPathComponent("FixtureTrash", isDirectory: true)
+        let holdingDir = fixtureRoot.appendingPathComponent("Holding", isDirectory: true)
+        let receiptsDir = fixtureRoot.appendingPathComponent("Receipts", isDirectory: true)
+        for dir in [apps, trashDir, holdingDir, receiptsDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        let appURL = try createFixtureApp(in: apps, name: "SketchBox", bundleID: "com.example.sketchbox")
+        let supportDir = library.appendingPathComponent("Application Support/com.example.sketchbox", isDirectory: true)
+        let prefPlist = library.appendingPathComponent("Preferences/com.example.sketchbox.plist")
+        let appCacheDir = library.appendingPathComponent("Caches/com.example.sketchbox", isDirectory: true)
+        let unrelatedCacheDir = library.appendingPathComponent("Caches/com.other.unrelated", isDirectory: true)
+        try writeFixtureFile(supportDir.appendingPathComponent("settings.db"), size: 2048)
+        try writeFixtureFile(prefPlist, size: 512)
+        try writeFixtureFile(appCacheDir.appendingPathComponent("thumbs.bin"), size: 1024)
+        try writeFixtureFile(unrelatedCacheDir.appendingPathComponent("keep.bin"), size: 1024)
+
+        let appsScope = FileScope(id: "scope.user-apps", kind: .userApplications, displayName: "User Applications", rootPath: apps.path, isEnabled: true)
+        let snapshot = try await DiskCatalogScanner.scan(scopes: [appsScope])
+        let env = CleanupEnvironment(
+            homeDirectory: fixtureRoot,
+            applicationsDirectories: [apps],
+            includeStorageAndJunk: false
+        )
+        let report = try await CleanupAnalyzer.analyze(snapshot: snapshot, environment: env)
+        let plan = try XCTUnwrap(report.uninstallPlans.first { $0.bundleIdentifier == "com.example.sketchbox" })
+        let unrelatedCacheItem = makeTestCleanupItem(
+            url: unrelatedCacheDir,
+            approvedRoot: library.appendingPathComponent("Caches"),
+            category: .userCaches,
+            isDirectory: true
+        )
+
+        // 1. With app scope disabled, BOTH the app bundle and all associated support items must be blocked.
+        var disabledAppsScope = appsScope
+        disabledAppsScope.isEnabled = false
+        let revokedUninstallPolicy = CleanupAuthorizedScopePolicy.forLiveConfiguration(
+            homeDirectory: fixtureRoot,
+            scopes: [disabledAppsScope],
+            includeStorageAndJunk: false,
+            uninstallPlan: plan
+        )
+        let revokedUninstallContext = CleanupValidationContext(
+            homeDirectory: fixtureRoot,
+            approvedRoots: [],
+            authorizedScopePolicy: revokedUninstallPolicy
+        )
+        for item in plan.allItems {
+            XCTAssertEqual(CleanupSafetyValidator.validate(item: item, context: revokedUninstallContext).block, .unknownSource)
+        }
+
+        // 2. With app scope enabled and includeStorageAndJunk == false:
+        //    - The app bundle AND its verified owned support items are authorized.
+        //    - Unrelated ~/Library cache items remain blocked.
+        let activeUninstallPolicy = CleanupAuthorizedScopePolicy.forLiveConfiguration(
+            homeDirectory: fixtureRoot,
+            scopes: [appsScope],
+            includeStorageAndJunk: false,
+            uninstallPlan: plan
+        )
+        let activeUninstallContext = CleanupValidationContext(
+            homeDirectory: fixtureRoot,
+            approvedRoots: [appsScope.rootPath],
+            authorizedScopePolicy: activeUninstallPolicy
+        )
+        for item in plan.allItems {
+            XCTAssertNil(CleanupSafetyValidator.validate(item: item, context: activeUninstallContext).block, "Expected \(item.displayName) to be authorized")
+        }
+        XCTAssertEqual(CleanupSafetyValidator.validate(item: unrelatedCacheItem, context: activeUninstallContext).block, .unknownSource)
+
+        let executor = CleanupExecutor(
+            trashMover: DirectoryTrashMover(trashDirectory: trashDir),
+            holdingDirectory: holdingDir,
+            receiptStore: CleanupReceiptStore(receiptsDirectory: receiptsDir)
+        )
+        let receipt = try executor.executeConfirmed(
+            items: plan.allItems,
+            category: .appUninstall,
+            title: "Uninstall SketchBox",
+            context: activeUninstallContext
+        )
+        XCTAssertEqual(receipt.movedCount, plan.allItems.count)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: appURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: supportDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: prefPlist.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: appCacheDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedCacheDir.path))
     }
 
     // MARK: - Helpers

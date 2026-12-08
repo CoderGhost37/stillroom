@@ -751,6 +751,9 @@ final class FileWorkspaceTests: XCTestCase {
         try FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
 
         _ = try createFixtureApp(in: apps, name: "InstalledApp", bundleID: "com.example.installedapp")
+        let nestedDir = apps.appendingPathComponent("Utilities", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        _ = try createFixtureApp(in: nestedDir, name: "NestedApp", bundleID: "com.example.nestedapp")
 
         // 1. Valid orphan (>30 days, strict bundle ID, not installed, not running)
         let validOrphan = appSupport.appendingPathComponent("com.oldvendor.retiredapp", isDirectory: true)
@@ -759,12 +762,24 @@ final class FileWorkspaceTests: XCTestCase {
         try setModifiedDate(validFile, to: oldDate)
         try setModifiedDate(validOrphan, to: oldDate)
 
-        // 2. Installed app's support dir (must NOT be flagged)
+        // 2. Installed app's support dir (top-level + subfolder + external volume via resolver must NOT be flagged)
         let installedSupport = appSupport.appendingPathComponent("com.example.installedapp", isDirectory: true)
         let installedFile = installedSupport.appendingPathComponent("data.db")
         try writeFixtureFile(installedFile, size: 4096)
         try setModifiedDate(installedFile, to: oldDate)
         try setModifiedDate(installedSupport, to: oldDate)
+
+        let nestedSupport = appSupport.appendingPathComponent("com.example.nestedapp", isDirectory: true)
+        let nestedFile = nestedSupport.appendingPathComponent("data.db")
+        try writeFixtureFile(nestedFile, size: 4096)
+        try setModifiedDate(nestedFile, to: oldDate)
+        try setModifiedDate(nestedSupport, to: oldDate)
+
+        let customVolumeSupport = appSupport.appendingPathComponent("com.example.externalvolapp", isDirectory: true)
+        let customVolumeFile = customVolumeSupport.appendingPathComponent("data.db")
+        try writeFixtureFile(customVolumeFile, size: 4096)
+        try setModifiedDate(customVolumeFile, to: oldDate)
+        try setModifiedDate(customVolumeSupport, to: oldDate)
 
         // 3. Running app's support dir (must NOT be flagged)
         let runningSupport = appSupport.appendingPathComponent("com.example.runningorphan", isDirectory: true)
@@ -794,21 +809,58 @@ final class FileWorkspaceTests: XCTestCase {
         try setModifiedDate(appleFile, to: oldDate)
         try setModifiedDate(appleFolder, to: oldDate)
 
+        let scanResolver = InstalledAppResolver.scanning(
+            directories: [apps],
+            additionalBundleIDs: ["com.example.externalvolapp"],
+            useLaunchServices: false
+        )
         let env = CleanupEnvironment(
             homeDirectory: fixtureRoot,
             applicationsDirectories: [apps],
             runningApps: RunningAppSnapshot(bundleIdentifiers: ["com.example.runningorphan"]),
+            installedAppResolver: scanResolver,
             includeStorageAndJunk: true
         )
         let report = try await CleanupAnalyzer.analyze(snapshot: .empty, environment: env, now: now, calendar: cal)
         let orphans = report.items(for: .orphanedAppData)
         XCTAssertEqual(orphans.map(\.displayName), ["com.oldvendor.retiredapp"])
-        XCTAssertEqual(orphans.first?.disposition, .hold30Days)
+        let orphanItem = try XCTUnwrap(orphans.first)
+        XCTAssertEqual(orphanItem.disposition, .hold30Days)
 
-        // When no applications directory exists (installed-app signal unavailable), leave orphan items out!
+        // Confirmation recheck: app reinstalled between scan and confirmation MUST block!
+        let reinstalledContext = CleanupValidationContext(
+            homeDirectory: fixtureRoot,
+            approvedRoots: [appSupport.path],
+            installedAppResolver: InstalledAppResolver(isReliable: true) { $0 == "com.oldvendor.retiredapp" },
+            orphanedAppDataAgeDays: 30,
+            validationNow: now
+        )
+        XCTAssertEqual(
+            CleanupSafetyValidator.validate(item: orphanItem, context: reinstalledContext).block,
+            .installedAppProtected("com.oldvendor.retiredapp")
+        )
+
+        // Confirmation recheck: orphan touched within 30 days before confirmation MUST block!
+        let notInstalledContext = CleanupValidationContext(
+            homeDirectory: fixtureRoot,
+            approvedRoots: [appSupport.path],
+            installedAppResolver: InstalledAppResolver(isReliable: true) { _ in false },
+            orphanedAppDataAgeDays: 30,
+            validationNow: now
+        )
+        XCTAssertNil(CleanupSafetyValidator.validate(item: orphanItem, context: notInstalledContext).block)
+        try setModifiedDate(validFile, to: recentDate)
+        XCTAssertEqual(
+            CleanupSafetyValidator.validate(item: orphanItem, context: notInstalledContext).block,
+            .modifiedSinceScan
+        )
+
+        // When installed-app signal is unavailable, leave orphan items out!
+        let unavailableResolver = InstalledAppResolver(isReliable: false) { _ in false }
         let missingAppsEnv = CleanupEnvironment(
             homeDirectory: fixtureRoot,
             applicationsDirectories: [fixtureRoot.appendingPathComponent("NonExistentApps")],
+            installedAppResolver: unavailableResolver,
             includeStorageAndJunk: true
         )
         let missingReport = try await CleanupAnalyzer.analyze(snapshot: .empty, environment: missingAppsEnv, now: now, calendar: cal)

@@ -115,6 +115,9 @@ public struct CleanupValidationContext: Sendable {
     public var hiddenFilePaths: Set<String>
     public var hiddenIndexUnavailable: Bool
     public var runningApps: RunningAppSnapshot
+    public var installedAppResolver: InstalledAppResolver?
+    public var orphanedAppDataAgeDays: Int
+    public var validationNow: Date
     public var duplicateKeepersByCohortID: [String: CleanupItem]
     public var selectedItemPaths: Set<String>
     public var verifyModificationDrift: Bool
@@ -125,6 +128,9 @@ public struct CleanupValidationContext: Sendable {
         hiddenFilePaths: Set<String> = [],
         hiddenIndexUnavailable: Bool = false,
         runningApps: RunningAppSnapshot = .empty,
+        installedAppResolver: InstalledAppResolver? = nil,
+        orphanedAppDataAgeDays: Int = 30,
+        validationNow: Date = Date(),
         duplicateKeepersByCohortID: [String: CleanupItem] = [:],
         selectedItemPaths: Set<String> = [],
         verifyModificationDrift: Bool = true
@@ -138,6 +144,9 @@ public struct CleanupValidationContext: Sendable {
         })
         self.hiddenIndexUnavailable = hiddenIndexUnavailable
         self.runningApps = runningApps
+        self.installedAppResolver = installedAppResolver
+        self.orphanedAppDataAgeDays = orphanedAppDataAgeDays
+        self.validationNow = validationNow
         self.duplicateKeepersByCohortID = duplicateKeepersByCohortID
         self.selectedItemPaths = Set(selectedItemPaths.map(FileWorkspacePaths.normalize))
         self.verifyModificationDrift = verifyModificationDrift
@@ -272,6 +281,31 @@ public enum CleanupSafetyValidator {
                     return CleanupValidationResult(item: item, block: .modifiedSinceScan)
                 }
                 if let currentModified, !ModificationTime.unchanged(stored: item.modifiedAt, current: currentModified) {
+                    return CleanupValidationResult(item: item, block: .modifiedSinceScan)
+                }
+            }
+        }
+
+        if item.category == .orphanedAppData {
+            guard let bundleID = item.ownerBundleIdentifier, !bundleID.isEmpty else {
+                return CleanupValidationResult(item: item, block: .unknownSource)
+            }
+            let resolver = context.installedAppResolver ?? InstalledAppResolver.scanning(
+                directories: [
+                    URL(fileURLWithPath: "/Applications", isDirectory: true),
+                    context.homeDirectory.appendingPathComponent("Applications", isDirectory: true)
+                ],
+                useLaunchServices: true
+            )
+            guard resolver.isReliable else {
+                return CleanupValidationResult(item: item, block: .unknownSource)
+            }
+            if resolver.isBundleInstalled(bundleID) {
+                return CleanupValidationResult(item: item, block: .installedAppProtected(bundleID))
+            }
+            if let cutoff = Calendar.current.date(byAdding: .day, value: -context.orphanedAppDataAgeDays, to: context.validationNow) {
+                guard let latest = CleanupAnalyzer.latestActivityDateNoFollow(atPath: path),
+                      latest <= cutoff else {
                     return CleanupValidationResult(item: item, block: .modifiedSinceScan)
                 }
             }

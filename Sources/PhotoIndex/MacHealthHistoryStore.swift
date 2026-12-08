@@ -1,3 +1,4 @@
+#if canImport(SQLite3)
 import Foundation
 import SQLite3
 
@@ -372,3 +373,4 @@ public final class MacHealthHistoryStore: @unchecked Sendable {
         sqlite3_column_type(stmt, index) == SQLITE_NULL ? nil : Int(sqlite3_column_int(stmt, index))
     }
 }
+#endif

@@ -5,13 +5,19 @@ struct StillroomApp: App {
     @NSApplicationDelegateAdaptor(StillroomApplicationDelegate.self) private var applicationDelegate
     @State private var model: AppModel
     @State private var screenshotActions: ScreenshotActionsController
-    @State private var macHealth = MacHealthController()
-    @State private var fileWorkspace = FileWorkspaceController()
+    @State private var macHealth: MacHealthController
+    @State private var fileWorkspace: FileWorkspaceController
     @State private var fileQuickSearch = FileWorkspaceQuickSearchPanelController()
+    @State private var macHealthQuickPanel = MacHealthQuickPanelController()
 
     init() {
         let appModel = AppModel()
+        let workspace = FileWorkspaceController()
+        let health = MacHealthController()
+        health.bindFileWorkspace(workspace)
         _model = State(initialValue: appModel)
+        _fileWorkspace = State(initialValue: workspace)
+        _macHealth = State(initialValue: health)
         _screenshotActions = State(initialValue: ScreenshotActionsController { url in
             appModel.screenshotSaved(url)
         })
@@ -21,6 +27,13 @@ struct StillroomApp: App {
         WindowGroup {
             RootView(model: model)
                 .frame(minWidth: 900, minHeight: 600)
+                .background {
+                    MacHealthSceneBridge(
+                        controller: macHealth,
+                        fileWorkspace: fileWorkspace,
+                        quickPanel: macHealthQuickPanel
+                    )
+                }
                 .task {
                     if ScreenshotSession.isEnabled {
                         await ScreenshotSession.run(model: model)
@@ -125,17 +138,33 @@ struct StillroomApp: App {
         }
 
         Window("Mac Health", id: "mac-health") {
-            MacHealthWindowView(controller: macHealth)
+            MacHealthWindowView(
+                controller: macHealth,
+                fileWorkspace: fileWorkspace,
+                quickPanel: macHealthQuickPanel
+            )
         }
         .defaultSize(width: 1080, height: 720)
         .commands {
-            MacHealthCommands(controller: macHealth)
+            MacHealthCommands(
+                controller: macHealth,
+                fileWorkspace: fileWorkspace,
+                quickPanel: macHealthQuickPanel
+            )
         }
 
         MenuBarExtra(isInserted: $macHealth.menuBarEnabled) {
-            MacHealthMenuBarContent(controller: macHealth)
+            MacHealthMenuBarContent(
+                controller: macHealth,
+                fileWorkspace: fileWorkspace,
+                quickPanel: macHealthQuickPanel
+            )
         } label: {
-            MacHealthMenuBarLabel(controller: macHealth)
+            MacHealthMenuBarLabel(
+                controller: macHealth,
+                fileWorkspace: fileWorkspace,
+                quickPanel: macHealthQuickPanel
+            )
         }
         .menuBarExtraStyle(.window)
 

@@ -263,6 +263,12 @@ enum FileWorkspacePreviewLoader {
     }
 }
 
+private final class NotificationObserverToken: @unchecked Sendable {
+    private let token: NSObjectProtocol
+    init(_ token: NSObjectProtocol) { self.token = token }
+    deinit { NotificationCenter.default.removeObserver(token) }
+}
+
 @MainActor
 @Observable
 final class FileWorkspaceController {
@@ -310,7 +316,7 @@ final class FileWorkspaceController {
 
     private var scanTask: Task<Void, Never>?
     private var didBootstrap = false
-    nonisolated(unsafe) private var hiddenObserver: NSObjectProtocol?
+    private var hiddenObserver: NotificationObserverToken?
 
     init(homeDirectory: URL = StillroomPreferences.home) {
         self.homeDirectory = homeDirectory
@@ -318,7 +324,7 @@ final class FileWorkspaceController {
         self.executor = CleanupExecutor.production(homeDirectory: homeDirectory)
         loadPersistedState()
         loadReceipts()
-        hiddenObserver = NotificationCenter.default.addObserver(
+        let token = NotificationCenter.default.addObserver(
             forName: .stillroomHiddenMediaDidChange,
             object: nil,
             queue: .main
@@ -329,12 +335,7 @@ final class FileWorkspaceController {
                 self?.handleHiddenMediaDidChange(hidden: isHidden, affectedPaths: paths)
             }
         }
-    }
-
-    deinit {
-        if let hiddenObserver {
-            NotificationCenter.default.removeObserver(hiddenObserver)
-        }
+        hiddenObserver = NotificationObserverToken(token)
     }
 
     func handleHiddenMediaDidChange(hidden: Bool, affectedPaths: [String]) {
@@ -471,11 +472,13 @@ final class FileWorkspaceController {
                 let appDirs = currentScopes
                     .filter { $0.isEnabled && ($0.kind == .applications || $0.kind == .userApplications) }
                     .map { URL(fileURLWithPath: $0.rootPath, isDirectory: true) }
+                let installedResolver = self.captureInstalledAppResolver()
                 let environment = CleanupEnvironment(
                     homeDirectory: home,
                     applicationsDirectories: appDirs.isEmpty ? nil : appDirs,
                     hiddenFilePaths: hiddenPaths,
                     runningApps: runningApps,
+                    installedAppResolver: installedResolver,
                     thresholds: .standard,
                     includeStorageAndJunk: includeJunk
                 )
@@ -761,6 +764,45 @@ final class FileWorkspaceController {
         cleanupReport.items(for: category).filter { selectedCleanupItemIDs.contains($0.id) && $0.isEligible }
     }
 
+    func canTrashUserFile(_ entry: DiskFileEntry) -> Bool {
+        guard !entry.isAppBundle, !entry.isOSProtected else { return false }
+        guard let scope = scopes.first(where: { $0.id == entry.scopeID && $0.isEnabled }) else {
+            return false
+        }
+        return FileWorkspacePaths.isPath(entry.path, inside: scope.rootPath)
+    }
+
+    func prepareTrashConfirmation(for entry: DiskFileEntry) {
+        guard canTrashUserFile(entry),
+              let scope = scopes.first(where: { $0.id == entry.scopeID && $0.isEnabled }) else {
+            statusMessage = "Only eligible user files inside an enabled scan scope can be moved to Trash here."
+            return
+        }
+        let item = CleanupItem(
+            id: "manual-trash:\(entry.path)",
+            category: .manualTrash,
+            path: entry.path,
+            displayName: entry.name,
+            byteSize: entry.byteSize,
+            modifiedAt: entry.modifiedAt,
+            reason: "Selected from Files view",
+            disposition: .trash,
+            ownerBundleIdentifier: entry.bundleIdentifier,
+            ownerAppName: nil,
+            isDirectory: entry.isPackage,
+            approvedRootPath: scope.rootPath
+        )
+        let context = makeLiveValidationContext(selectedItems: [item], duplicateKeepersByCohortID: [:])
+        let validations = CleanupSafetyValidator.validateAll(items: [item], context: context)
+        pendingConfirmation = CleanupConfirmationDraft(
+            category: .manualTrash,
+            title: "Move \(entry.name) to Trash",
+            requestedItems: [item],
+            validations: validations,
+            duplicateKeepersByCohortID: [:]
+        )
+    }
+
     func prepareConfirmation(for category: CleanupCategory) {
         let chosen = selectedItems(in: category)
         guard !chosen.isEmpty else { return }
@@ -926,10 +968,35 @@ final class FileWorkspaceController {
             hiddenFilePaths: hiddenPaths,
             hiddenIndexUnavailable: hiddenUnavailable,
             runningApps: captureRunningApps(),
+            installedAppResolver: captureInstalledAppResolver(),
             duplicateKeepersByCohortID: duplicateKeepersByCohortID,
             selectedItemPaths: Set(selectedItems.map(\.path)),
             verifyModificationDrift: true
         )
+    }
+
+    private func captureInstalledAppResolver() -> InstalledAppResolver {
+        let appDirs = scopes
+            .filter { $0.isEnabled && ($0.kind == .applications || $0.kind == .userApplications) }
+            .map { URL(fileURLWithPath: $0.rootPath, isDirectory: true) }
+        let directoryResolver = InstalledAppResolver.scanning(
+            directories: appDirs.isEmpty
+                ? [URL(fileURLWithPath: "/Applications", isDirectory: true), homeDirectory.appendingPathComponent("Applications", isDirectory: true)]
+                : appDirs,
+            useLaunchServices: true
+        )
+        return InstalledAppResolver(isReliable: true) { bundleID in
+            if directoryResolver.isBundleInstalled(bundleID) { return true }
+            let urls = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID)
+            for url in urls {
+                let path = FileWorkspacePaths.normalize(url.path)
+                if path.contains("/.Trash/") || path.contains("/Stillroom/Holding/") { continue }
+                if FileManager.default.fileExists(atPath: path) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     private func loadHiddenMediaState() -> HiddenMediaLoadResult {

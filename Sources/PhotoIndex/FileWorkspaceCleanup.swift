@@ -1,4 +1,91 @@
 import Foundation
+#if canImport(CoreServices)
+import CoreServices
+#endif
+
+public struct InstalledAppResolver: Sendable {
+    public let isReliable: Bool
+    private let check: @Sendable (String) -> Bool
+
+    public init(isReliable: Bool, check: @escaping @Sendable (String) -> Bool) {
+        self.isReliable = isReliable
+        self.check = check
+    }
+
+    public func isBundleInstalled(_ bundleIdentifier: String) -> Bool {
+        let normalized = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        return check(normalized)
+    }
+
+    /// Scans `directories` (including nested folders up to depth 4, without following symlinks)
+    /// and optionally queries macOS LaunchServices for registered apps anywhere on disk or custom volumes.
+    public static func scanning(
+        directories: [URL],
+        additionalBundleIDs: Set<String> = [],
+        useLaunchServices: Bool = true
+    ) -> InstalledAppResolver {
+        let fm = FileManager.default
+        var discovered = Set(additionalBundleIDs.map { $0.lowercased() })
+        var readableDirCount = 0
+
+        for rootURL in directories {
+            let rootPath = FileWorkspacePaths.normalize(rootURL.path)
+            var isDir: ObjCBool = false
+            guard !FileWorkspaceProtection.isSymbolicLink(atPath: rootPath),
+                  fm.fileExists(atPath: rootPath, isDirectory: &isDir),
+                  isDir.boolValue,
+                  (try? fm.contentsOfDirectory(atPath: rootPath)) != nil else {
+                continue
+            }
+            readableDirCount += 1
+            var stack: [(path: String, depth: Int)] = [(rootPath, 0)]
+            while let current = stack.popLast() {
+                guard let names = try? fm.contentsOfDirectory(atPath: current.path) else { continue }
+                for name in names where !name.hasPrefix(".") {
+                    let child = (current.path as NSString).appendingPathComponent(name)
+                    if FileWorkspaceProtection.isSymbolicLink(atPath: child) { continue }
+                    var childIsDir: ObjCBool = false
+                    guard fm.fileExists(atPath: child, isDirectory: &childIsDir), childIsDir.boolValue else { continue }
+                    if name.lowercased().hasSuffix(".app") {
+                        if let bid = FileWorkspaceProtection.readBundleMetadata(atAppPath: child).bundleID?.lowercased(), !bid.isEmpty {
+                            discovered.insert(bid)
+                        }
+                    } else if current.depth < 4 && !FileWorkspaceProtection.isOpaquePackageName(name) {
+                        stack.append((child, current.depth + 1))
+                    }
+                }
+            }
+        }
+
+        let captured = discovered
+        #if canImport(CoreServices)
+        let lsEnabled = useLaunchServices
+        #else
+        let lsEnabled = false
+        #endif
+        let reliable = readableDirCount > 0 || !captured.isEmpty || lsEnabled
+
+        return InstalledAppResolver(isReliable: reliable) { bundleID in
+            if captured.contains(bundleID) { return true }
+            #if canImport(CoreServices)
+            if lsEnabled {
+                if let unmanaged = LSCopyApplicationURLsForBundleIdentifier(bundleID as CFString, nil) {
+                    let urls = (unmanaged.takeRetainedValue() as? [URL]) ?? []
+                    for url in urls {
+                        let path = FileWorkspacePaths.normalize(url.path)
+                        if path.contains("/.Trash/") || path.contains("/Stillroom/Holding/") { continue }
+                        if FileManager.default.fileExists(atPath: path) {
+                            return true
+                        }
+                    }
+                }
+            }
+            #endif
+            return false
+        }
+    }
+}
 
 public struct CleanupThresholds: Equatable, Sendable {
     public var duplicateMinBytes: Int64
@@ -91,6 +178,7 @@ public struct CleanupEnvironment: Sendable {
     public var applicationsDirectories: [URL]
     public var hiddenFilePaths: Set<String>
     public var runningApps: RunningAppSnapshot
+    public var installedAppResolver: InstalledAppResolver?
     public var thresholds: CleanupThresholds
     public var includeStorageAndJunk: Bool
 
@@ -99,6 +187,7 @@ public struct CleanupEnvironment: Sendable {
         applicationsDirectories: [URL]? = nil,
         hiddenFilePaths: Set<String> = [],
         runningApps: RunningAppSnapshot = .empty,
+        installedAppResolver: InstalledAppResolver? = nil,
         thresholds: CleanupThresholds = .standard,
         includeStorageAndJunk: Bool = true
     ) {
@@ -117,6 +206,7 @@ public struct CleanupEnvironment: Sendable {
             return canonical.isEmpty ? [normalized] : [normalized, canonical]
         })
         self.runningApps = runningApps
+        self.installedAppResolver = installedAppResolver
         self.thresholds = thresholds
         self.includeStorageAndJunk = includeStorageAndJunk
     }
@@ -862,37 +952,17 @@ public enum CleanupAnalyzer {
         now: Date,
         calendar: Calendar
     ) -> [CleanupItem] {
-        // Require a reliable installed-app signal; if no applications directory can be inspected, leave items out rather than guessing.
-        let fileManager = FileManager.default
-        var installedBundleIDs: Set<String> = []
-        var inspectedAppDirCount = 0
-
-        for entry in catalogEntries where entry.isAppBundle {
-            if let bid = entry.bundleIdentifier?.lowercased(), !bid.isEmpty {
-                installedBundleIDs.insert(bid)
-            }
-        }
-
-        for appDir in environment.applicationsDirectories {
-            let normalized = FileWorkspacePaths.normalize(appDir.path)
-            var isDir: ObjCBool = false
-            guard !FileWorkspaceProtection.isSymbolicLink(atPath: normalized),
-                  fileManager.fileExists(atPath: normalized, isDirectory: &isDir),
-                  isDir.boolValue,
-                  let names = try? fileManager.contentsOfDirectory(atPath: normalized) else {
-                continue
-            }
-            inspectedAppDirCount += 1
-            for name in names where name.lowercased().hasSuffix(".app") {
-                let appPath = (normalized as NSString).appendingPathComponent(name)
-                guard !FileWorkspaceProtection.isSymbolicLink(atPath: appPath) else { continue }
-                if let bid = FileWorkspaceProtection.readBundleMetadata(atAppPath: appPath).bundleID?.lowercased(), !bid.isEmpty {
-                    installedBundleIDs.insert(bid)
-                }
-            }
-        }
-
-        guard inspectedAppDirCount > 0 else { return [] }
+        // Require a reliable installed-app signal (LaunchServices / NSWorkspace + app directories);
+        // if unavailable, leave orphan items out rather than risking misclassification.
+        let catalogBundleIDs = Set(
+            catalogEntries.filter(\.isAppBundle).compactMap { $0.bundleIdentifier?.lowercased() }
+        )
+        let resolver = environment.installedAppResolver ?? InstalledAppResolver.scanning(
+            directories: environment.applicationsDirectories,
+            additionalBundleIDs: catalogBundleIDs,
+            useLaunchServices: true
+        )
+        guard resolver.isReliable else { return [] }
         guard let cutoff = calendar.date(byAdding: .day, value: -environment.thresholds.orphanedAppDataAgeDays, to: now) else {
             return []
         }
@@ -917,7 +987,8 @@ public enum CleanupAnalyzer {
                 }
                 let lowerBundleID = candidateBundleID.lowercased()
                 guard isStrictThirdPartyBundleID(lowerBundleID) else { continue }
-                guard !installedBundleIDs.contains(lowerBundleID) else { continue }
+                guard !catalogBundleIDs.contains(lowerBundleID) else { continue }
+                guard !resolver.isBundleInstalled(lowerBundleID) else { continue }
                 guard environment.runningApps.runningAppName(forBundleID: lowerBundleID, path: nil) == nil else { continue }
 
                 let childPath = FileWorkspacePaths.normalize(childURL.path)
@@ -968,7 +1039,7 @@ public enum CleanupAnalyzer {
         }
     }
 
-    private static func latestActivityDateNoFollow(atPath rootPath: String) -> Date? {
+    public static func latestActivityDateNoFollow(atPath rootPath: String) -> Date? {
         let fm = FileManager.default
         guard !FileWorkspaceProtection.isSymbolicLink(atPath: rootPath) else { return nil }
         var isDir: ObjCBool = false

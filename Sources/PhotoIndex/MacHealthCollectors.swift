@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Foundation
 import IOKit
@@ -1413,3 +1414,4 @@ public enum MacHealthProcessController {
         return .succeeded(detail: "Sent \(force ? "SIGKILL" : "SIGTERM") to \(process.name) (PID \(process.identity.pid)).")
     }
 }
+#endif

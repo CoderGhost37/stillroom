@@ -1,4 +1,6 @@
+#if canImport(Darwin)
 import Darwin
+#endif
 import Foundation
 import XCTest
 @testable import PhotoIndex
@@ -79,6 +81,7 @@ final class MacHealthTests: XCTestCase {
         XCTAssertEqual(candidates.map(\.identity.pid), [777])
     }
 
+    #if os(macOS)
     func testDisposableChildReversibleDarwinBackgroundPolicyAndVerifiedTermination() throws {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -172,6 +175,7 @@ final class MacHealthTests: XCTestCase {
             .rejected(.processExited)
         )
     }
+    #endif
 
     func testParsersHandleRealFormatsAndUnavailableStatesHonestly() {
         XCTAssertEqual(MacHealthParsers.parseFileVaultStatus("FileVault is On.\n", exitCode: 0), .on)
@@ -313,6 +317,7 @@ final class MacHealthTests: XCTestCase {
         XCTAssertTrue(badEval.findings.contains(where: { $0.id == "stability-panics" }))
     }
 
+    #if canImport(SQLite3)
     func testLocalSQLiteHistoryPersistsQueriesRangesAndPrunes() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-health-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -359,6 +364,229 @@ final class MacHealthTests: XCTestCase {
         XCTAssertEqual(try reopened.points(in: .day, now: now).count, 2)
         XCTAssertEqual(try reopened.points(in: .week, now: now).count, 3)
         XCTAssertEqual(try reopened.points(in: .month, now: now).count, 4)
+    }
+
+    func testHistoryStoreDefaultURLUsesProvidedHomeDirectory() {
+        let qaHome = URL(fileURLWithPath: "/tmp/stillroom-qa-home", isDirectory: true)
+        let url = MacHealthHistoryStore.defaultURL(home: qaHome)
+        XCTAssertEqual(
+            url.path,
+            "/tmp/stillroom-qa-home/Library/Application Support/Stillroom/mac-health-history.sqlite"
+        )
+    }
+    #endif
+
+    func testSharedCleanupSummaryDeduplicatesOverlappingPathsAcrossCategories() {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let overlappingPath = "/Users/tester/Downloads/OldInstaller.dmg"
+        let keeperPath = "/Users/tester/Desktop/OldInstaller.dmg"
+        let screenshotPath = "/Users/tester/Desktop/Screen Shot 2024-01-01.png"
+        let blockedCachePath = "/Users/tester/Library/Caches/com.apple.Safari"
+        let manualPath = "/Users/tester/Documents/ManualChoice.pdf"
+        let appPath = "/Applications/SampleApp.app"
+
+        let keeper = CleanupItem(
+            id: "dup-keeper:\(keeperPath)",
+            category: .duplicates,
+            path: keeperPath,
+            displayName: "OldInstaller.dmg",
+            byteSize: 120_000_000,
+            modifiedAt: now,
+            reason: "Protected keeper copy",
+            disposition: .trash,
+            cohortID: "cohort-1",
+            isKeeper: true,
+            approvedRootPath: "/Users/tester/Desktop",
+            safetyBlock: .duplicateKeeperProtected
+        )
+        let dupCopy = CleanupItem(
+            id: "dup:\(overlappingPath)",
+            category: .duplicates,
+            path: overlappingPath,
+            displayName: "OldInstaller.dmg",
+            byteSize: 120_000_000,
+            modifiedAt: now,
+            reason: "Byte-identical copy",
+            disposition: .trash,
+            cohortID: "cohort-1",
+            isKeeper: false,
+            approvedRootPath: "/Users/tester/Downloads"
+        )
+        let installerItem = CleanupItem(
+            id: "installer:\(overlappingPath)",
+            category: .installers,
+            path: overlappingPath,
+            displayName: "OldInstaller.dmg",
+            byteSize: 120_000_000,
+            modifiedAt: now,
+            reason: "Installer older than 14 days",
+            disposition: .trash,
+            approvedRootPath: "/Users/tester/Downloads"
+        )
+        let forgottenDownload = CleanupItem(
+            id: "forgotten-download:\(overlappingPath)",
+            category: .forgottenDownloads,
+            path: overlappingPath,
+            displayName: "OldInstaller.dmg",
+            byteSize: 120_000_000,
+            modifiedAt: now,
+            reason: "Forgotten download",
+            disposition: .trash,
+            approvedRootPath: "/Users/tester/Downloads"
+        )
+        let oldScreenshot = CleanupItem(
+            id: "old-screenshot:\(screenshotPath)",
+            category: .oldScreenshots,
+            path: screenshotPath,
+            displayName: "Screen Shot 2024-01-01.png",
+            byteSize: 40_000_000,
+            modifiedAt: now,
+            reason: "Screenshot older than 30 days",
+            disposition: .trash,
+            approvedRootPath: "/Users/tester/Desktop"
+        )
+        let blockedCache = CleanupItem(
+            id: "browser-cache:\(blockedCachePath)",
+            category: .browserCaches,
+            path: blockedCachePath,
+            displayName: "Safari Cache",
+            byteSize: 25_000_000,
+            modifiedAt: now,
+            reason: "Browser disk cache",
+            disposition: .trash,
+            isDirectory: true,
+            approvedRootPath: "/Users/tester/Library/Caches",
+            safetyBlock: .activeAppRunning("Safari")
+        )
+        let manualItem = CleanupItem(
+            id: "manual-trash:\(manualPath)",
+            category: .manualTrash,
+            path: manualPath,
+            displayName: "ManualChoice.pdf",
+            byteSize: 15_000_000,
+            modifiedAt: now,
+            reason: "Selected from Files view",
+            disposition: .trash,
+            approvedRootPath: "/Users/tester/Documents"
+        )
+        let appItem = CleanupItem(
+            id: "app:\(appPath)",
+            category: .appUninstall,
+            path: appPath,
+            displayName: "SampleApp.app",
+            byteSize: 200_000_000,
+            modifiedAt: now,
+            reason: "Installed app",
+            disposition: .trash,
+            isDirectory: true,
+            approvedRootPath: "/Applications"
+        )
+
+        let report = CleanupAnalysisReport(
+            analyzedAt: now,
+            duplicateCohorts: [
+                DuplicateCohort(
+                    id: "cohort-1",
+                    sha256: "abc123",
+                    byteSize: 120_000_000,
+                    keeper: keeper,
+                    duplicates: [dupCopy]
+                )
+            ],
+            itemsByCategory: [
+                .installers: [installerItem],
+                .forgottenDownloads: [forgottenDownload],
+                .oldScreenshots: [oldScreenshot],
+                .browserCaches: [blockedCache],
+                .manualTrash: [manualItem]
+            ],
+            uninstallPlans: [
+                AppUninstallPlan(
+                    id: "plan-sample",
+                    appName: "SampleApp",
+                    bundleIdentifier: "com.example.sample",
+                    bundleVersion: "1.0",
+                    appItem: appItem,
+                    associatedItems: []
+                )
+            ]
+        )
+
+        XCTAssertEqual(report.reclaimableBytes(for: .duplicates), 120_000_000)
+        XCTAssertEqual(report.reclaimableBytes(for: .installers), 120_000_000)
+        XCTAssertEqual(report.reclaimableBytes(for: .forgottenDownloads), 120_000_000)
+        XCTAssertEqual(report.reclaimableBytes(for: .oldScreenshots), 40_000_000)
+        XCTAssertEqual(report.reclaimableBytes(for: .browserCaches), 0)
+        XCTAssertEqual(report.uniqueReclaimableItemCount, 2)
+        XCTAssertEqual(report.totalReclaimableBytes, 160_000_000)
+
+        let summary = MacHealthCleanupSummaryBuilder.summarize(
+            report: report,
+            scannedScopeNames: ["Desktop", "Downloads"],
+            includedStorageAndJunk: true,
+            scannedFileCount: 42
+        )
+
+        XCTAssertFalse(summary.isEmpty)
+        XCTAssertEqual(summary.uniqueActionableCount, report.uniqueReclaimableItemCount)
+        XCTAssertEqual(summary.uniqueActionableBytes, report.totalReclaimableBytes)
+        XCTAssertEqual(summary.overlappingPathCount, 1)
+        XCTAssertEqual(summary.blockedItemCount, 1)
+        XCTAssertEqual(summary.scannedFileCount, 42)
+        XCTAssertEqual(summary.categories.count, 4)
+        XCTAssertFalse(summary.categories.contains(where: { $0.category == .browserCaches }))
+        XCTAssertFalse(summary.categories.contains(where: { $0.category == .appUninstall }))
+        XCTAssertFalse(summary.categories.contains(where: { $0.category == .manualTrash }))
+        XCTAssertEqual(summary.categories.last?.category, .oldScreenshots)
+        XCTAssertEqual(summary.categories.last?.actionableBytes, 40_000_000)
+        XCTAssertEqual(summary.categories.last?.actionableCount, 1)
+    }
+
+    func testSharedCleanupSummaryEmptyAndBlockedOnlyReportIsEmpty() {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let blockedItem = CleanupItem(
+            id: "unused-app:/Applications/Running.app",
+            category: .unusedApps,
+            path: "/Applications/Running.app",
+            displayName: "Running.app",
+            byteSize: 85_000_000,
+            modifiedAt: now,
+            reason: "Last used 8 months ago",
+            disposition: .trash,
+            isDirectory: true,
+            approvedRootPath: "/Applications",
+            safetyBlock: .activeAppRunning("Running")
+        )
+        let report = CleanupAnalysisReport(
+            analyzedAt: now,
+            duplicateCohorts: [],
+            itemsByCategory: [.unusedApps: [blockedItem]],
+            uninstallPlans: []
+        )
+
+        XCTAssertEqual(report.totalReclaimableBytes, 0)
+        XCTAssertEqual(report.uniqueReclaimableItemCount, 0)
+
+        let summary = MacHealthCleanupSummaryBuilder.summarize(
+            report: report,
+            scannedScopeNames: ["Applications"],
+            includedStorageAndJunk: false,
+            scannedFileCount: 10
+        )
+
+        XCTAssertTrue(summary.isEmpty)
+        XCTAssertTrue(summary.categories.isEmpty)
+        XCTAssertEqual(summary.uniqueActionableCount, 0)
+        XCTAssertEqual(summary.uniqueActionableBytes, 0)
+        XCTAssertEqual(summary.blockedItemCount, 1)
+        XCTAssertEqual(summary.overlappingPathCount, 0)
+    }
+
+    func testCleanupCheckupStateRunningFlag() {
+        XCTAssertFalse(MacHealthCleanupCheckupState.notRun.isRunning)
+        XCTAssertTrue(MacHealthCleanupCheckupState.running(progress: "Scanning…").isRunning)
+        XCTAssertFalse(MacHealthCleanupCheckupState.unavailable(reason: "No scopes").isRunning)
+        XCTAssertFalse(MacHealthCleanupCheckupState.failed(reason: "I/O error").isRunning)
     }
 
     // MARK: - Helpers

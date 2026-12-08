@@ -683,7 +683,7 @@ public enum MacHealthScoring {
                     category: .thermal,
                     severity: .warning,
                     title: "High sensor temperature (\(Int(peak.rounded()))°C)",
-                    detail: "At least one SMC sensor is above 95°C under current load.",
+                    detail: "At least one hardware temperature sensor is above 95°C under current load.",
                     deduction: 5,
                     action: .inspectSection("thermal")
                 ))
@@ -837,6 +837,76 @@ public enum MacHealthScoring {
             headline: headline,
             findings: sortedFindings,
             evaluatedAt: snapshot.capturedAt
+        )
+    }
+}
+
+public enum MacHealthCleanupSummaryBuilder {
+    public static func summarize(
+        report: CleanupAnalysisReport,
+        scannedScopeNames: [String],
+        includedStorageAndJunk: Bool,
+        scannedFileCount: Int
+    ) -> MacHealthCleanupCheckupSummary {
+        var categorySummaries: [MacHealthCleanupCategorySummary] = []
+        var categoryAppearancesByPath: [String: Int] = [:]
+        var uniqueBlockedPaths: Set<String> = []
+        let uniqueActionableBytesByPath = report.uniqueEligibleBytesByPath()
+
+        for category in CleanupAnalysisReport.actionableCategories {
+            let eligibleBytesByPath = report.uniqueEligibleBytesByPath(for: category)
+            var blockedPaths: Set<String> = []
+
+            for item in report.items(for: category) where !item.isEligible && !item.isKeeper {
+                let normalizedPath = FileWorkspacePaths.normalize(item.path)
+                if !normalizedPath.isEmpty {
+                    blockedPaths.insert(normalizedPath)
+                }
+            }
+
+            blockedPaths.subtract(eligibleBytesByPath.keys)
+
+            if !eligibleBytesByPath.isEmpty {
+                let categoryBytes = eligibleBytesByPath.values.reduce(Int64(0), +)
+                categorySummaries.append(MacHealthCleanupCategorySummary(
+                    category: category,
+                    actionableCount: eligibleBytesByPath.count,
+                    actionableBytes: categoryBytes,
+                    blockedCount: blockedPaths.count
+                ))
+
+                for path in eligibleBytesByPath.keys {
+                    categoryAppearancesByPath[path, default: 0] += 1
+                }
+            }
+
+            uniqueBlockedPaths.formUnion(blockedPaths)
+        }
+
+        uniqueBlockedPaths.subtract(uniqueActionableBytesByPath.keys)
+
+        categorySummaries.sort { lhs, rhs in
+            if lhs.actionableBytes != rhs.actionableBytes {
+                return lhs.actionableBytes > rhs.actionableBytes
+            }
+            if lhs.actionableCount != rhs.actionableCount {
+                return lhs.actionableCount > rhs.actionableCount
+            }
+            return lhs.category.title.localizedCaseInsensitiveCompare(rhs.category.title) == .orderedAscending
+        }
+
+        let overlappingPaths = categoryAppearancesByPath.values.filter { $0 > 1 }.count
+
+        return MacHealthCleanupCheckupSummary(
+            scannedAt: report.analyzedAt,
+            scannedScopeNames: scannedScopeNames,
+            includedStorageAndJunk: includedStorageAndJunk,
+            scannedFileCount: max(0, scannedFileCount),
+            categories: categorySummaries,
+            uniqueActionableCount: report.uniqueReclaimableItemCount,
+            uniqueActionableBytes: report.totalReclaimableBytes,
+            blockedItemCount: uniqueBlockedPaths.count,
+            overlappingPathCount: overlappingPaths
         )
     }
 }

@@ -1071,3 +1071,74 @@ public struct MacHealthHistoryPoint: Identifiable, Codable, Equatable, Sendable 
         self.sleepAssertionCount = sleepAssertionCount
     }
 }
+
+public struct MacHealthCleanupCategorySummary: Identifiable, Equatable, Sendable {
+    public var id: CleanupCategory { category }
+    public let category: CleanupCategory
+    public let actionableCount: Int
+    public let actionableBytes: Int64
+    public let blockedCount: Int
+
+    public init(
+        category: CleanupCategory,
+        actionableCount: Int,
+        actionableBytes: Int64,
+        blockedCount: Int = 0
+    ) {
+        self.category = category
+        self.actionableCount = actionableCount
+        self.actionableBytes = actionableBytes
+        self.blockedCount = blockedCount
+    }
+}
+
+public struct MacHealthCleanupCheckupSummary: Equatable, Sendable {
+    public let scannedAt: Date
+    public let scannedScopeNames: [String]
+    public let includedStorageAndJunk: Bool
+    public let scannedFileCount: Int
+    public let categories: [MacHealthCleanupCategorySummary]
+    public let uniqueActionableCount: Int
+    public let uniqueActionableBytes: Int64
+    public let blockedItemCount: Int
+    public let overlappingPathCount: Int
+
+    public var isEmpty: Bool {
+        uniqueActionableCount == 0
+    }
+
+    public init(
+        scannedAt: Date,
+        scannedScopeNames: [String],
+        includedStorageAndJunk: Bool,
+        scannedFileCount: Int,
+        categories: [MacHealthCleanupCategorySummary],
+        uniqueActionableCount: Int,
+        uniqueActionableBytes: Int64,
+        blockedItemCount: Int = 0,
+        overlappingPathCount: Int = 0
+    ) {
+        self.scannedAt = scannedAt
+        self.scannedScopeNames = scannedScopeNames
+        self.includedStorageAndJunk = includedStorageAndJunk
+        self.scannedFileCount = scannedFileCount
+        self.categories = categories
+        self.uniqueActionableCount = uniqueActionableCount
+        self.uniqueActionableBytes = uniqueActionableBytes
+        self.blockedItemCount = blockedItemCount
+        self.overlappingPathCount = overlappingPathCount
+    }
+}
+
+public enum MacHealthCleanupCheckupState: Equatable, Sendable {
+    case notRun
+    case running(progress: String)
+    case ready(MacHealthCleanupCheckupSummary)
+    case unavailable(reason: String)
+    case failed(reason: String)
+
+    public var isRunning: Bool {
+        if case .running = self { return true }
+        return false
+    }
+}

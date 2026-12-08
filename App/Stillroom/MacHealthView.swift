@@ -3,8 +3,344 @@ import Charts
 import PhotoIndex
 import SwiftUI
 
+struct MacHealthSceneBridge: View {
+    var controller: MacHealthController
+    var fileWorkspace: FileWorkspaceController
+    var quickPanel: MacHealthQuickPanelController
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear {
+                wireMacHealthCallbacks(
+                    controller: controller,
+                    fileWorkspace: fileWorkspace,
+                    quickPanel: quickPanel,
+                    openWindow: openWindow
+                )
+            }
+    }
+}
+
+@MainActor
+private func wireMacHealthCallbacks(
+    controller: MacHealthController,
+    fileWorkspace: FileWorkspaceController,
+    quickPanel: MacHealthQuickPanelController,
+    openWindow: OpenWindowAction
+) {
+    let openHealth: () -> Void = {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        openWindow(id: "mac-health")
+    }
+    let openFiles: () -> Void = {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        openWindow(id: FileWorkspaceScene.windowID)
+    }
+    controller.onOpenWindowRequested = openHealth
+    controller.onOpenFileWorkspaceRequested = openFiles
+    controller.onToggleQuickPanelRequested = {
+        quickPanel.toggle(
+            macHealth: controller,
+            fileWorkspace: fileWorkspace,
+            openHealth: openHealth,
+            openFileWorkspace: openFiles
+        )
+    }
+    controller.onShowQuickPanelRequested = {
+        quickPanel.show(
+            macHealth: controller,
+            fileWorkspace: fileWorkspace,
+            openHealth: openHealth,
+            openFileWorkspace: openFiles
+        )
+    }
+}
+
+@MainActor
+final class MacHealthQuickPanelController: NSObject {
+    private var panel: NSPanel?
+
+    func toggle(
+        macHealth: MacHealthController,
+        fileWorkspace: FileWorkspaceController,
+        openHealth: @escaping () -> Void,
+        openFileWorkspace: @escaping () -> Void
+    ) {
+        if let panel, panel.isVisible {
+            panel.orderOut(nil)
+            return
+        }
+        show(
+            macHealth: macHealth,
+            fileWorkspace: fileWorkspace,
+            openHealth: openHealth,
+            openFileWorkspace: openFileWorkspace
+        )
+    }
+
+    func show(
+        macHealth: MacHealthController,
+        fileWorkspace: FileWorkspaceController,
+        openHealth: @escaping () -> Void,
+        openFileWorkspace: @escaping () -> Void
+    ) {
+        if macHealth.snapshot == nil {
+            macHealth.refreshNow(includeSlowProbes: true, ensureCPUDelta: true)
+        }
+        fileWorkspace.startIfNeeded()
+
+        if panel == nil {
+            let newPanel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 620, height: 500),
+                styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            newPanel.isFloatingPanel = true
+            newPanel.level = .floating
+            newPanel.titleVisibility = .hidden
+            newPanel.titlebarAppearsTransparent = true
+            newPanel.isMovableByWindowBackground = true
+            newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            newPanel.center()
+            panel = newPanel
+        }
+        guard let panel else { return }
+
+        let content = MacHealthQuickPanelView(
+            macHealth: macHealth,
+            fileWorkspace: fileWorkspace,
+            onDismiss: { [weak panel] in panel?.orderOut(nil) },
+            onOpenHealth: { [weak panel] in
+                panel?.orderOut(nil)
+                openHealth()
+            },
+            onRunFullCheckup: { [weak panel] in
+                panel?.orderOut(nil)
+                macHealth.selectedSection = .overview
+                openHealth()
+                macHealth.runFullCheckup()
+            },
+            onOpenWorkspace: { [weak panel] queryText in
+                fileWorkspace.searchText = queryText
+                fileWorkspace.selectedSection = .allFiles
+                panel?.orderOut(nil)
+                openFileWorkspace()
+            }
+        )
+        panel.contentView = NSHostingView(rootView: content)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+}
+
+private struct MacHealthQuickPanelView: View {
+    @Bindable var macHealth: MacHealthController
+    @Bindable var fileWorkspace: FileWorkspaceController
+    let onDismiss: () -> Void
+    let onOpenHealth: () -> Void
+    let onRunFullCheckup: () -> Void
+    let onOpenWorkspace: (String) -> Void
+
+    @State private var queryText = ""
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        let result = fileWorkspace.quickSearchMatches(queryText: queryText, limit: 15)
+        VStack(spacing: 0) {
+            vitalsHeader
+            Divider()
+
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 16))
+                    .foregroundStyle(Palette.accentColor)
+                TextField("Quick search files (e.g. pdfs from last week, videos over 50 MB)…", text: $queryText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+                    .focused($searchFocused)
+                    .onSubmit {
+                        if let first = result.entries.first {
+                            fileWorkspace.openEntry(first)
+                            onDismiss()
+                        }
+                    }
+                if !queryText.isEmpty {
+                    Button {
+                        queryText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(Palette.secondaryColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            if !result.query.interpretations.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(result.query.interpretations, id: \.self) { chip in
+                            Text(chip)
+                                .font(StillroomFont.caption)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Palette.raisedColor, in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+                }
+            }
+
+            Divider()
+
+            if result.entries.isEmpty {
+                ContentUnavailableView(
+                    fileWorkspace.isScanning ? "Scanning Files…" : "No Matching Files",
+                    systemImage: "doc.text.magnifyingglass",
+                    description: Text(emptyDescription)
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(result.entries) { entry in
+                    HStack(spacing: 10) {
+                        Image(systemName: entry.kind.symbolName)
+                            .foregroundStyle(Palette.accentColor)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.name)
+                                .font(StillroomFont.controlMedium)
+                                .lineLimit(1)
+                            Text(entry.relativePath)
+                                .font(StillroomFont.caption)
+                                .foregroundStyle(Palette.secondaryColor)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text(Format.bytes(entry.byteSize))
+                            .font(StillroomFont.caption.monospacedDigit())
+                            .foregroundStyle(Palette.secondaryColor)
+                        Button("Reveal") {
+                            fileWorkspace.revealInFinder(entry.path)
+                            onDismiss()
+                        }
+                        .controlSize(.small)
+                        Button("Open") {
+                            fileWorkspace.openEntry(entry)
+                            onDismiss()
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .listStyle(.inset)
+            }
+
+            Divider()
+
+            HStack {
+                if fileWorkspace.isScanning {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(fileWorkspace.scanProgressText.isEmpty ? "Scanning files…" : fileWorkspace.scanProgressText)
+                            .font(StillroomFont.caption)
+                            .foregroundStyle(Palette.secondaryColor)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text("\(Format.count(fileWorkspace.catalog.entries.count)) files indexed")
+                        .font(StillroomFont.caption)
+                        .foregroundStyle(Palette.secondaryColor)
+                }
+                Spacer()
+                Button("Open in Files & Clean Up") {
+                    onOpenWorkspace(queryText)
+                }
+                .controlSize(.small)
+                Button("Close", action: onDismiss)
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+        .background(Palette.canvasColor)
+        .onAppear { searchFocused = true }
+    }
+
+    private var emptyDescription: String {
+        if let status = fileWorkspace.statusMessage, !status.isEmpty, fileWorkspace.catalog.entries.isEmpty {
+            return status
+        }
+        return "Try a filename, kind, size, or date."
+    }
+
+    private var vitalsHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                if let assessment = macHealth.assessment {
+                    Text("\(assessment.score)/100")
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(verdictColor(assessment.verdict))
+                    Text(assessment.verdict.label)
+                        .font(StillroomFont.caption.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(verdictColor(assessment.verdict).opacity(0.14), in: Capsule())
+                        .foregroundStyle(verdictColor(assessment.verdict))
+                } else {
+                    ProgressView().controlSize(.mini)
+                    Text("Measuring Mac vitals…")
+                        .font(StillroomFont.caption)
+                        .foregroundStyle(Palette.secondaryColor)
+                }
+                Spacer()
+                Button("Mac Health", action: onOpenHealth)
+                    .controlSize(.small)
+                Button(macHealth.isRunningCheckup ? "Checking…" : "Run Full Checkup", action: onRunFullCheckup)
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(macHealth.isRunningCheckup)
+            }
+
+            if let snapshot = macHealth.snapshot {
+                HStack(spacing: 12) {
+                    quickVitalPill(label: "CPU", value: cpuSummary(snapshot.cpu))
+                    quickVitalPill(label: "Mem", value: "\(Int(snapshot.memory.usedPercent.rounded()))% · \(snapshot.memory.pressure.label)")
+                    quickVitalPill(label: "Disk", value: "\(Format.bytes(snapshot.disk.availableImportantBytes)) avail")
+                    quickVitalPill(label: "Heat", value: thermalSummary(snapshot.thermal))
+                    if case .present(let battery) = snapshot.battery.presence {
+                        quickVitalPill(label: "Battery", value: "\(battery.chargePercent)%")
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Palette.sidebarColor)
+    }
+
+    private func quickVitalPill(label: String, value: String) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(StillroomFont.caption)
+                .foregroundStyle(Palette.secondaryColor)
+            Text(value)
+                .font(StillroomFont.caption.weight(.medium).monospacedDigit())
+                .lineLimit(1)
+        }
+    }
+}
+
 struct MacHealthCommands: Commands {
     @Bindable var controller: MacHealthController
+    var fileWorkspace: FileWorkspaceController
+    var quickPanel: MacHealthQuickPanelController
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -15,8 +351,24 @@ struct MacHealthCommands: Commands {
             }
             .keyboardShortcut("h", modifiers: [.command, .shift])
 
+            Button("Quick Vitals & File Search…") {
+                quickPanel.toggle(
+                    macHealth: controller,
+                    fileWorkspace: fileWorkspace,
+                    openHealth: {
+                        NSApplication.shared.activate(ignoringOtherApps: true)
+                        openWindow(id: "mac-health")
+                    },
+                    openFileWorkspace: {
+                        NSApplication.shared.activate(ignoringOtherApps: true)
+                        openWindow(id: FileWorkspaceScene.windowID)
+                    }
+                )
+            }
+
             Button("Run Full Checkup") {
                 NSApplication.shared.activate(ignoringOtherApps: true)
+                controller.selectedSection = .overview
                 openWindow(id: "mac-health")
                 controller.runFullCheckup()
             }
@@ -25,7 +377,7 @@ struct MacHealthCommands: Commands {
             Divider()
 
             Toggle("Menu Bar Vitals", isOn: $controller.menuBarEnabled)
-            Toggle("Global Hotkey (⌃⌥⌘H)", isOn: $controller.globalHotkeyEnabled)
+            Toggle("Global Hotkey (⌃⌥Space)", isOn: $controller.globalHotkeyEnabled)
 
             if !controller.balancedRecords.isEmpty {
                 Divider()
@@ -39,6 +391,8 @@ struct MacHealthCommands: Commands {
 
 struct MacHealthMenuBarLabel: View {
     var controller: MacHealthController
+    var fileWorkspace: FileWorkspaceController
+    var quickPanel: MacHealthQuickPanelController
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -48,16 +402,20 @@ struct MacHealthMenuBarLabel: View {
                 .monospacedDigit()
         }
         .onAppear {
-            controller.onOpenWindowRequested = {
-                NSApplication.shared.activate(ignoringOtherApps: true)
-                openWindow(id: "mac-health")
-            }
+            wireMacHealthCallbacks(
+                controller: controller,
+                fileWorkspace: fileWorkspace,
+                quickPanel: quickPanel,
+                openWindow: openWindow
+            )
         }
     }
 }
 
 struct MacHealthMenuBarContent: View {
     @Bindable var controller: MacHealthController
+    var fileWorkspace: FileWorkspaceController
+    var quickPanel: MacHealthQuickPanelController
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -90,7 +448,7 @@ struct MacHealthMenuBarContent: View {
                         Text("\(Int(snapshot.memory.usedPercent.rounded()))% · \(snapshot.memory.pressure.label)").monospacedDigit()
                     }
                     GridRow {
-                        Text("Disk Free").foregroundStyle(.secondary)
+                        Text("Disk Available").foregroundStyle(.secondary)
                         Text(Format.bytes(snapshot.disk.availableImportantBytes)).monospacedDigit()
                     }
                     GridRow {
@@ -107,6 +465,12 @@ struct MacHealthMenuBarContent: View {
                         Text("Network").foregroundStyle(.secondary)
                         Text(networkSummary(snapshot.network)).monospacedDigit()
                     }
+                    if let cleanupText = menuBarCleanupSummary {
+                        GridRow {
+                            Text("Clean Up").foregroundStyle(.secondary)
+                            Text(cleanupText).monospacedDigit()
+                        }
+                    }
                 }
                 .font(.caption)
             } else {
@@ -117,16 +481,27 @@ struct MacHealthMenuBarContent: View {
 
             Divider()
 
+            Button {
+                openQuickPanel()
+            } label: {
+                Label("Quick File Search…", systemImage: "magnifyingglass")
+            }
+
             Button("Open Mac Health") {
                 openHealthWindow()
             }
             .keyboardShortcut("h", modifiers: [.command, .shift])
 
-            Button(controller.isRunningCheckup ? "Running Checkup…" : "Run Full Checkup") {
+            Button(controller.isRunningCheckup ? "Running Full Checkup…" : "Run Full Checkup") {
+                controller.selectedSection = .overview
                 openHealthWindow()
                 controller.runFullCheckup()
             }
             .disabled(controller.isRunningCheckup)
+
+            Button("Open Files & Clean Up") {
+                openFileWorkspaceWindow()
+            }
 
             if !controller.balancedRecords.isEmpty {
                 Button("Restore \(controller.balancedRecords.count) Balanced Processes") {
@@ -136,15 +511,43 @@ struct MacHealthMenuBarContent: View {
 
             Divider()
 
-            Toggle("Global Hotkey (⌃⌥⌘H)", isOn: $controller.globalHotkeyEnabled)
+            Toggle("Global Hotkey (⌃⌥Space)", isOn: $controller.globalHotkeyEnabled)
+            if let hotkeyError = controller.globalHotkeyError {
+                Text(hotkeyError)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Toggle("Show Menu Bar Vitals", isOn: $controller.menuBarEnabled)
         }
         .padding(12)
-        .frame(width: 280)
+        .frame(width: 296)
         .onAppear {
-            controller.onOpenWindowRequested = {
-                openHealthWindow()
+            wireMacHealthCallbacks(
+                controller: controller,
+                fileWorkspace: fileWorkspace,
+                quickPanel: quickPanel,
+                openWindow: openWindow
+            )
+        }
+    }
+
+    private var menuBarCleanupSummary: String? {
+        switch controller.cleanupCheckupState {
+        case .notRun:
+            return nil
+        case .running:
+            return "Scanning…"
+        case .ready(let summary):
+            if summary.isEmpty {
+                return "No actionable items"
             }
+            let unit = summary.uniqueActionableCount == 1 ? "item" : "items"
+            return "\(Format.count(summary.uniqueActionableCount)) \(unit) · \(Format.bytes(summary.uniqueActionableBytes))"
+        case .unavailable:
+            return "Unavailable"
+        case .failed:
+            return "Scan failed"
         }
     }
 
@@ -152,10 +555,26 @@ struct MacHealthMenuBarContent: View {
         NSApplication.shared.activate(ignoringOtherApps: true)
         openWindow(id: "mac-health")
     }
+
+    private func openFileWorkspaceWindow() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        openWindow(id: FileWorkspaceScene.windowID)
+    }
+
+    private func openQuickPanel() {
+        quickPanel.show(
+            macHealth: controller,
+            fileWorkspace: fileWorkspace,
+            openHealth: openHealthWindow,
+            openFileWorkspace: openFileWorkspaceWindow
+        )
+    }
 }
 
 struct MacHealthWindowView: View {
     @Bindable var controller: MacHealthController
+    var fileWorkspace: FileWorkspaceController
+    var quickPanel: MacHealthQuickPanelController
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -218,10 +637,12 @@ struct MacHealthWindowView: View {
         }
         .frame(minWidth: 920, minHeight: 620)
         .onAppear {
-            controller.onOpenWindowRequested = {
-                NSApplication.shared.activate(ignoringOtherApps: true)
-                openWindow(id: "mac-health")
-            }
+            wireMacHealthCallbacks(
+                controller: controller,
+                fileWorkspace: fileWorkspace,
+                quickPanel: quickPanel,
+                openWindow: openWindow
+            )
             controller.setWindowVisible(true)
         }
         .onDisappear {
@@ -281,6 +702,14 @@ struct MacHealthWindowView: View {
             }
 
             Button {
+                controller.openQuickPanel()
+            } label: {
+                Label("Quick Search", systemImage: "magnifyingglass")
+            }
+            .buttonStyle(.bordered)
+            .help("Open Quick Vitals & File Search panel")
+
+            Button {
                 controller.refreshNow(includeSlowProbes: false)
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
@@ -289,15 +718,16 @@ struct MacHealthWindowView: View {
             .disabled(controller.isRefreshing || controller.isRunningCheckup)
 
             Button {
+                controller.selectedSection = .overview
                 controller.runFullCheckup()
             } label: {
                 if controller.isRunningCheckup {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("Checking…")
+                        Text("Running Full Checkup…")
                     }
                 } else {
-                    Label("Run Checkup", systemImage: "stethoscope")
+                    Label("Run Full Checkup", systemImage: "stethoscope")
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -355,7 +785,7 @@ private struct MacHealthOverviewSection: View {
                 VitalCard(
                     title: "Disk & Drive",
                     symbol: "internaldrive",
-                    primary: "\(Format.bytes(snapshot.disk.availableImportantBytes)) free",
+                    primary: "\(Format.bytes(snapshot.disk.availableImportantBytes)) available",
                     secondary: "\(snapshot.disk.volumeName) · \(Int(snapshot.disk.usedPercent.rounded()))% used",
                     detail: "SMART: \(snapshot.disk.smartStatus.label)"
                 )
@@ -367,7 +797,7 @@ private struct MacHealthOverviewSection: View {
                     secondary: fanSummary(snapshot.thermal.fans),
                     detail: snapshot.thermal.sensors.isEmpty
                         ? (snapshot.thermal.sensorNote ?? "Sensors unavailable")
-                        : "\(snapshot.thermal.sensors.count) active SMC sensors"
+                        : "\(snapshot.thermal.sensors.count) active \(snapshot.thermal.sensors.count == 1 ? "sensor" : "sensors")"
                 )
 
                 VitalCard(
@@ -437,7 +867,7 @@ private struct MacHealthOverviewSection: View {
                 }
             }
 
-            HealthSurfaceCard(title: "Checkup Findings (\(assessment.findings.count))") {
+            HealthSurfaceCard(title: "Health Findings (\(assessment.findings.count))") {
                 if assessment.findings.isEmpty {
                     Label("No health issues detected in this snapshot.", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
@@ -477,7 +907,187 @@ private struct MacHealthOverviewSection: View {
                     }
                 }
             }
+
+            MacHealthCleanupCheckupCard(controller: controller)
         }
+    }
+}
+
+private struct MacHealthCleanupCheckupCard: View {
+    @Bindable var controller: MacHealthController
+
+    var body: some View {
+        HealthSurfaceCard(title: "Full Checkup: File Cleanup Findings") {
+            switch controller.cleanupCheckupState {
+            case .notRun:
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("No file cleanup scan has run in this session. Background Mac Health polling never scans your files.")
+                        .font(StillroomFont.metadata)
+                        .foregroundStyle(Palette.secondaryColor)
+                    HStack(spacing: 10) {
+                        Button("Run Full Checkup") {
+                            controller.runFullCheckup()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(controller.isRunningCheckup)
+
+                        Button("Open Files & Clean Up") {
+                            controller.openFileWorkspace()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+            case .running(let progress):
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(progress)
+                            .font(StillroomFont.control)
+                    }
+                    Text("Read-only scan of your enabled Files & Clean Up scopes. No files are moved or preselected.")
+                        .font(StillroomFont.caption)
+                        .foregroundStyle(Palette.secondaryColor)
+                }
+
+            case .unavailable(let reason):
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("File cleanup scan unavailable")
+                                .font(StillroomFont.controlMedium)
+                            Text(reason)
+                                .font(StillroomFont.metadata)
+                                .foregroundStyle(Palette.secondaryColor)
+                        }
+                    }
+                    Button("Open Files & Clean Up") {
+                        controller.openFileWorkspace()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+            case .failed(let reason):
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "xmark.octagon.fill")
+                            .foregroundStyle(.red)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("File cleanup scan failed")
+                                .font(StillroomFont.controlMedium)
+                            Text(reason)
+                                .font(StillroomFont.metadata)
+                                .foregroundStyle(Palette.secondaryColor)
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        Button("Retry Full Checkup") {
+                            controller.runFullCheckup()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(controller.isRunningCheckup)
+
+                        Button("Open Files & Clean Up") {
+                            controller.openFileWorkspace()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+            case .ready(let summary):
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 24) {
+                        LabeledMetric(label: "Actionable Items (Unique)", value: Format.count(summary.uniqueActionableCount))
+                        LabeledMetric(label: "Reclaimable Space (Unique)", value: Format.bytes(summary.uniqueActionableBytes))
+                        LabeledMetric(label: "Files Scanned", value: Format.count(summary.scannedFileCount))
+                        Spacer()
+                        Button("Open Files & Clean Up") {
+                            controller.openFileWorkspace()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Text(scopeSummaryText(summary))
+                        .font(StillroomFont.caption)
+                        .foregroundStyle(Palette.secondaryColor)
+
+                    if summary.overlappingPathCount > 0 {
+                        Text("Unique-by-path totals count \(Format.count(summary.overlappingPathCount)) \(summary.overlappingPathCount == 1 ? "file" : "files") appearing in multiple categories once.")
+                            .font(StillroomFont.caption)
+                            .foregroundStyle(Palette.secondaryColor)
+                    }
+
+                    if summary.blockedItemCount > 0 {
+                        Text("\(Format.count(summary.blockedItemCount)) protected or active \(summary.blockedItemCount == 1 ? "item" : "items") excluded from actionable totals.")
+                            .font(StillroomFont.caption)
+                            .foregroundStyle(Palette.secondaryColor)
+                    }
+
+                    if summary.isEmpty {
+                        Label("No actionable cleanup items found in your enabled scopes.", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .font(StillroomFont.control)
+                    } else {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(summary.categories) { row in
+                                HStack(alignment: .center, spacing: 10) {
+                                    Image(systemName: row.category.symbolName)
+                                        .foregroundStyle(Palette.accentColor)
+                                        .frame(width: 20)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(row.category.title)
+                                            .font(StillroomFont.controlMedium)
+                                        Text(row.category.subtitle)
+                                            .font(StillroomFont.caption)
+                                            .foregroundStyle(Palette.secondaryColor)
+                                            .lineLimit(2)
+                                    }
+                                    Spacer()
+                                    VStack(alignment: .trailing, spacing: 2) {
+                                        Text(Format.bytes(row.actionableBytes))
+                                            .font(StillroomFont.controlMedium.monospacedDigit())
+                                        Text("\(Format.count(row.actionableCount)) \(row.actionableCount == 1 ? "item" : "items")")
+                                            .font(StillroomFont.caption.monospacedDigit())
+                                            .foregroundStyle(Palette.secondaryColor)
+                                    }
+                                    Button("Review in Files & Clean Up") {
+                                        controller.openCleanupReview(for: row.category)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                if row.id != summary.categories.last?.id {
+                                    Divider()
+                                }
+                            }
+                        }
+
+                        Text("Read-only report. Nothing is preselected or moved until you review and confirm in Files & Clean Up.")
+                            .font(StillroomFont.caption)
+                            .foregroundStyle(Palette.secondaryColor)
+                    }
+                }
+            }
+        }
+    }
+
+    private func scopeSummaryText(_ summary: MacHealthCleanupCheckupSummary) -> String {
+        var parts = summary.scannedScopeNames
+        if summary.includedStorageAndJunk {
+            parts.append("Storage & Junk")
+        }
+        let scopeList = parts.isEmpty ? "Enabled locations" : parts.joined(separator: ", ")
+        return "Scanned \(scopeList) at \(Format.timestamp(summary.scannedAt))."
     }
 }
 
@@ -942,17 +1552,22 @@ private struct MacHealthSystemSecuritySection: View {
         VStack(alignment: .leading, spacing: 18) {
             HealthSurfaceCard(title: "Security Posture") {
                 VStack(alignment: .leading, spacing: 10) {
-                    SecurityRow(label: "FileVault Disk Encryption", value: snapshot.security.fileVault.label, ok: snapshot.security.fileVault == .on)
+                    SecurityRow(
+                        label: "FileVault Disk Encryption",
+                        value: snapshot.security.fileVault.label,
+                        indicator: fileVaultIndicator(snapshot.security.fileVault)
+                    )
                     Divider()
-                    SecurityRow(label: "Gatekeeper App Verification", value: snapshot.security.gatekeeper.label, ok: snapshot.security.gatekeeper == .enabled)
+                    SecurityRow(
+                        label: "Gatekeeper App Verification",
+                        value: snapshot.security.gatekeeper.label,
+                        indicator: gatekeeperIndicator(snapshot.security.gatekeeper)
+                    )
                     Divider()
                     SecurityRow(
                         label: "Application Firewall",
                         value: "\(snapshot.security.firewall.label) · Stealth Mode: \(snapshot.security.stealthMode.label)",
-                        ok: {
-                            if case .enabled = snapshot.security.firewall { return true }
-                            return false
-                        }()
+                        indicator: firewallIndicator(snapshot.security.firewall)
                     )
                     HStack {
                         Button("Privacy & Security Settings") {
@@ -1162,19 +1777,42 @@ private struct MacHealthHistorySection: View {
                 } else {
                     VStack(alignment: .leading, spacing: 12) {
                         Chart(series) { point in
-                            AreaMark(
-                                x: .value("Time", point.timestamp),
-                                y: .value(controller.historyMetric.rawValue, point.value)
-                            )
-                            .foregroundStyle(Palette.accentColor.opacity(0.16))
-                            LineMark(
-                                x: .value("Time", point.timestamp),
-                                y: .value(controller.historyMetric.rawValue, point.value)
-                            )
-                            .foregroundStyle(Palette.accentColor)
-                            .interpolationMethod(.catmullRom)
+                            if series.count == 1 {
+                                PointMark(
+                                    x: .value("Time", point.timestamp),
+                                    y: .value(controller.historyMetric.rawValue, point.value)
+                                )
+                                .foregroundStyle(Palette.accentColor)
+                                .symbolSize(90)
+                            } else {
+                                AreaMark(
+                                    x: .value("Time", point.timestamp),
+                                    y: .value(controller.historyMetric.rawValue, point.value)
+                                )
+                                .foregroundStyle(Palette.accentColor.opacity(0.16))
+                                LineMark(
+                                    x: .value("Time", point.timestamp),
+                                    y: .value(controller.historyMetric.rawValue, point.value)
+                                )
+                                .foregroundStyle(Palette.accentColor)
+                                .interpolationMethod(series.count >= 3 ? .catmullRom : .linear)
+                                if series.count <= 15 {
+                                    PointMark(
+                                        x: .value("Time", point.timestamp),
+                                        y: .value(controller.historyMetric.rawValue, point.value)
+                                    )
+                                    .foregroundStyle(Palette.accentColor)
+                                    .symbolSize(36)
+                                }
+                            }
                         }
                         .frame(height: 240)
+
+                        if series.count == 1 {
+                            Text("1 sample recorded so far. Additional samples are saved every 30 seconds while Mac Health or Menu Bar Vitals are active.")
+                                .font(StillroomFont.caption)
+                                .foregroundStyle(Palette.secondaryColor)
+                        }
 
                         let values = series.map(\.value)
                         if let minVal = values.min(), let maxVal = values.max() {
@@ -1326,15 +1964,40 @@ private struct LabeledMetric: View {
     }
 }
 
+private enum SecurityIndicator {
+    case ok
+    case warning
+    case inProgress
+    case unavailable
+
+    var symbol: String {
+        switch self {
+        case .ok: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .inProgress: return "arrow.triangle.2.circlepath.circle.fill"
+        case .unavailable: return "questionmark.circle"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .ok: return .green
+        case .warning: return .orange
+        case .inProgress: return .blue
+        case .unavailable: return .secondary
+        }
+    }
+}
+
 private struct SecurityRow: View {
     let label: String
     let value: String
-    let ok: Bool
+    let indicator: SecurityIndicator
 
     var body: some View {
         HStack {
-            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(ok ? .green : .orange)
+            Image(systemName: indicator.symbol)
+                .foregroundStyle(indicator.color)
             Text(label)
                 .font(StillroomFont.controlMedium)
             Spacer()
@@ -1342,6 +2005,31 @@ private struct SecurityRow: View {
                 .font(StillroomFont.metadata)
                 .foregroundStyle(Palette.secondaryColor)
         }
+    }
+}
+
+private func fileVaultIndicator(_ state: MacHealthFileVaultState) -> SecurityIndicator {
+    switch state {
+    case .on: return .ok
+    case .off: return .warning
+    case .inProgress: return .inProgress
+    case .unavailable: return .unavailable
+    }
+}
+
+private func gatekeeperIndicator(_ state: MacHealthGatekeeperState) -> SecurityIndicator {
+    switch state {
+    case .enabled: return .ok
+    case .disabled: return .warning
+    case .unavailable: return .unavailable
+    }
+}
+
+private func firewallIndicator(_ state: MacHealthFirewallState) -> SecurityIndicator {
+    switch state {
+    case .enabled: return .ok
+    case .disabled: return .warning
+    case .unavailable: return .unavailable
     }
 }
 

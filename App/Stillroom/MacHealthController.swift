@@ -105,15 +105,18 @@ enum MacHealthConfirmationRequest: Identifiable {
 @MainActor
 @Observable
 final class MacHealthController {
+    let homeDirectory: URL
     private(set) var snapshot: MacHealthSnapshot?
     private(set) var assessment: MacHealthAssessment?
     private(set) var historyPoints: [MacHealthHistoryPoint] = []
     private(set) var isRefreshing = false
     private(set) var isRunningCheckup = false
     private(set) var lastCheckupAt: Date?
+    private(set) var cleanupCheckupState: MacHealthCleanupCheckupState = .notRun
     private(set) var balancedRecords: [MacHealthBalanceRecord] = []
     private(set) var statusMessage: String?
     private(set) var historyStoreWarning: String?
+    private(set) var globalHotkeyError: String?
 
     var selectedSection: MacHealthSection = .overview
     var historyRange: MacHealthHistoryRange = .hour {
@@ -131,38 +134,47 @@ final class MacHealthController {
 
     var globalHotkeyEnabled: Bool {
         didSet {
+            guard !isUpdatingHotkeyToggle else { return }
             UserDefaults.standard.set(globalHotkeyEnabled, forKey: Self.hotkeyKey)
             updateGlobalHotkey()
         }
     }
 
     @ObservationIgnored var onOpenWindowRequested: (() -> Void)?
+    @ObservationIgnored var onOpenFileWorkspaceRequested: (() -> Void)?
+    @ObservationIgnored var onToggleQuickPanelRequested: (() -> Void)?
+    @ObservationIgnored var onShowQuickPanelRequested: (() -> Void)?
 
+    @ObservationIgnored private weak var fileWorkspace: FileWorkspaceController?
     @ObservationIgnored private let probe = MacHealthSystemProbe()
     @ObservationIgnored private let historyStore: MacHealthHistoryStore?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var isWindowVisible = false
     @ObservationIgnored private var lastHistoryWriteAt: Date?
     @ObservationIgnored private var didPruneHistory = false
+    @ObservationIgnored private var isUpdatingHotkeyToggle = false
+    @ObservationIgnored private var hiddenMediaGeneration = 0
+    @ObservationIgnored private var hiddenMediaObserver: NSObjectProtocol?
     @ObservationIgnored private let hotkeyRegistrar = MacHealthGlobalHotkey()
 
     private static let menuBarKey = "macHealthMenuBarEnabled"
-    private static let hotkeyKey = "macHealthGlobalHotkeyEnabled"
+    private static let hotkeyKey = "macHealthGlobalHotkeyControlOptionSpaceEnabled"
     private static let balanceLedgerKey = "macHealthBalanceLedgerV1"
 
-    init() {
+    init(homeDirectory: URL = StillroomPreferences.home) {
+        self.homeDirectory = homeDirectory
         let defaults = UserDefaults.standard
         if defaults.object(forKey: Self.menuBarKey) == nil {
             defaults.set(true, forKey: Self.menuBarKey)
         }
         if defaults.object(forKey: Self.hotkeyKey) == nil {
-            defaults.set(true, forKey: Self.hotkeyKey)
+            defaults.set(false, forKey: Self.hotkeyKey)
         }
         self.menuBarEnabled = defaults.bool(forKey: Self.menuBarKey)
         self.globalHotkeyEnabled = defaults.bool(forKey: Self.hotkeyKey)
 
         do {
-            let url = MacHealthHistoryStore.defaultURL()
+            let url = MacHealthHistoryStore.defaultURL(home: homeDirectory)
             let store = try MacHealthHistoryStore(path: url.path)
             self.historyStore = store
             self.lastCheckupAt = try? store.lastCheckupDate()
@@ -174,8 +186,60 @@ final class MacHealthController {
         self.balancedRecords = Self.loadBalanceLedger()
         reconcileBalanceLedger()
         reloadHistory()
-        updateGlobalHotkey()
+        hiddenMediaObserver = NotificationCenter.default.addObserver(
+            forName: .stillroomHiddenMediaDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.hiddenMediaGeneration += 1
+                if case .ready = self.cleanupCheckupState {
+                    self.cleanupCheckupState = .notRun
+                }
+            }
+        }
+        if globalHotkeyEnabled {
+            updateGlobalHotkey()
+        }
         updatePollingSchedule()
+    }
+
+    deinit {
+        if let hiddenMediaObserver {
+            NotificationCenter.default.removeObserver(hiddenMediaObserver)
+        }
+    }
+
+    func bindFileWorkspace(_ workspace: FileWorkspaceController) {
+        fileWorkspace = workspace
+    }
+
+    func openQuickPanel() {
+        if let onShowQuickPanelRequested {
+            onShowQuickPanelRequested()
+        } else if let onToggleQuickPanelRequested {
+            onToggleQuickPanelRequested()
+        } else {
+            onOpenWindowRequested?()
+        }
+    }
+
+    func toggleQuickPanel() {
+        if let onToggleQuickPanelRequested {
+            onToggleQuickPanelRequested()
+        } else {
+            onOpenWindowRequested?()
+        }
+    }
+
+    func openFileWorkspace() {
+        onOpenFileWorkspaceRequested?()
+    }
+
+    func openCleanupReview(for category: CleanupCategory) {
+        fileWorkspace?.selectedSection = .cleanup(category)
+        onOpenFileWorkspaceRequested?()
     }
 
     var menuBarCompactLabel: String {
@@ -225,26 +289,33 @@ final class MacHealthController {
     func runFullCheckup() {
         guard !isRunningCheckup else { return }
         isRunningCheckup = true
-        statusMessage = "Running full Mac Health checkup…"
+        cleanupCheckupState = .running(progress: "Preparing file cleanup scan…")
+        statusMessage = "Running Full Checkup (Mac Health & File Cleanup)…"
         let metadata = collectRunningAppMetadata()
         let probe = self.probe
 
         Task {
-            let captured = await Task.detached(priority: .userInitiated) {
+            let healthTask = Task.detached(priority: .userInitiated) {
                 probe.captureSnapshot(includeSlowProbes: true, ensureCPUDelta: true, appMetadata: metadata)
-            }.value
+            }
+            let cleanupTask = Task { @MainActor in
+                await self.runExplicitCleanupScan()
+            }
 
+            let captured = await healthTask.value
             let evaluated = MacHealthScoring.evaluate(captured)
             self.snapshot = captured
             self.assessment = evaluated
             self.lastCheckupAt = evaluated.evaluatedAt
-            self.isRunningCheckup = false
-            self.statusMessage = "Checkup finished: \(evaluated.score)/100 (\(evaluated.verdict.label))."
-
             self.persistSample(snapshot: captured, assessment: evaluated, forceWrite: true)
             try? self.historyStore?.recordCheckup(evaluated)
             self.reconcileBalanceLedger()
             self.reloadHistory()
+
+            let cleanupResult = await cleanupTask.value
+            self.cleanupCheckupState = cleanupResult
+            self.isRunningCheckup = false
+            self.statusMessage = Self.formatFullCheckupStatus(assessment: evaluated, cleanupState: cleanupResult)
         }
     }
 
@@ -266,7 +337,7 @@ final class MacHealthController {
 
             self.persistSample(snapshot: captured, assessment: evaluated, forceWrite: false)
             self.reconcileBalanceLedger()
-            if self.isWindowVisible && self.selectedSection == .history {
+            if self.historyPoints.isEmpty || (self.isWindowVisible && self.selectedSection == .history) {
                 self.reloadHistory()
             }
         }
@@ -484,13 +555,175 @@ final class MacHealthController {
 
     private func updateGlobalHotkey() {
         if globalHotkeyEnabled {
-            hotkeyRegistrar.register { [weak self] in
+            let result = hotkeyRegistrar.register(
+                keyCode: UInt32(kVK_Space),
+                modifiers: UInt32(controlKey | optionKey)
+            ) { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.onOpenWindowRequested?()
+                    self?.toggleQuickPanel()
                 }
+            }
+            switch result {
+            case .registered:
+                globalHotkeyError = nil
+            case .failed(let status):
+                let detail = "Control-Option-Space could not be registered (OSStatus \(status)). Another app or macOS shortcut may already use it."
+                globalHotkeyError = detail
+                statusMessage = detail
+                isUpdatingHotkeyToggle = true
+                globalHotkeyEnabled = false
+                UserDefaults.standard.set(false, forKey: Self.hotkeyKey)
+                isUpdatingHotkeyToggle = false
             }
         } else {
             hotkeyRegistrar.unregister()
+            globalHotkeyError = nil
+        }
+    }
+
+    private func runExplicitCleanupScan() async -> MacHealthCleanupCheckupState {
+        guard let workspace = fileWorkspace else {
+            return .unavailable(reason: "Files & Clean Up is unavailable in this session.")
+        }
+
+        let currentScopes = workspace.scopes
+        let enabledScopes = currentScopes.filter(\.isEnabled)
+        let includeJunk = workspace.includeStorageAndJunk
+        let home = workspace.homeDirectory
+
+        if enabledScopes.isEmpty && !includeJunk {
+            return .unavailable(reason: "No file scopes or Storage & Junk locations are enabled in Files & Clean Up.")
+        }
+
+        let startHiddenGeneration = hiddenMediaGeneration
+        let hiddenPaths: Set<String>
+        switch HiddenMediaIndexReader.loadHiddenPaths(homeDirectory: home) {
+        case .absent:
+            hiddenPaths = []
+        case .loaded(let paths):
+            hiddenPaths = paths
+        case .unreadable(let reason):
+            return .unavailable(reason: "Stillroom's Hidden album index could not be read (\(reason)). File cleanup scan paused to protect Hidden media.")
+        }
+
+        let runningApps = Self.captureRunningAppSnapshot()
+        cleanupCheckupState = .running(progress: "Scanning enabled file scopes…")
+
+        do {
+            let catalogSnapshot = try await Task.detached(priority: .userInitiated) {
+                try await DiskCatalogScanner.scan(
+                    scopes: currentScopes,
+                    options: DiskCatalogOptions(hiddenFilePaths: hiddenPaths)
+                ) { progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isRunningCheckup else { return }
+                        self.cleanupCheckupState = .running(
+                            progress: "Scanning \(progress.currentScope) (\(Format.count(progress.scannedFiles)) files)…"
+                        )
+                    }
+                }
+            }.value
+            try Task.checkCancellation()
+
+            cleanupCheckupState = .running(progress: "Analyzing Clean Up categories…")
+            let appDirs = currentScopes
+                .filter { $0.isEnabled && ($0.kind == .applications || $0.kind == .userApplications) }
+                .map { URL(fileURLWithPath: $0.rootPath, isDirectory: true) }
+            let environment = CleanupEnvironment(
+                homeDirectory: home,
+                applicationsDirectories: appDirs.isEmpty ? nil : appDirs,
+                hiddenFilePaths: hiddenPaths,
+                runningApps: runningApps,
+                thresholds: .standard,
+                includeStorageAndJunk: includeJunk
+            )
+
+            let report = try await Task.detached(priority: .userInitiated) {
+                try await CleanupAnalyzer.analyze(snapshot: catalogSnapshot, environment: environment)
+            }.value
+            try Task.checkCancellation()
+
+            if hiddenMediaGeneration != startHiddenGeneration {
+                return .unavailable(reason: "Hidden media changed during the scan. Run Full Checkup again to refresh.")
+            }
+
+            let summary = MacHealthCleanupSummaryBuilder.summarize(
+                report: report,
+                scannedScopeNames: enabledScopes.map(\.displayName),
+                includedStorageAndJunk: includeJunk,
+                scannedFileCount: catalogSnapshot.entries.count
+            )
+
+            if !workspace.isScanning,
+               workspace.pendingConfirmation == nil,
+               workspace.selectedCleanupItemIDs.isEmpty,
+               workspace.scopes == currentScopes,
+               workspace.includeStorageAndJunk == includeJunk {
+                workspace.catalog = catalogSnapshot
+                workspace.cleanupReport = report
+                if workspace.selectedUninstallPlanID == nil {
+                    workspace.selectedUninstallPlanID = report.uninstallPlans.first?.id
+                }
+            }
+
+            return .ready(summary)
+        } catch is CancellationError {
+            return .notRun
+        } catch {
+            return .failed(reason: error.localizedDescription)
+        }
+    }
+
+    private static func captureRunningAppSnapshot() -> RunningAppSnapshot {
+        var bundleIDs: Set<String> = []
+        var execPaths: Set<String> = []
+        var namesByBundleID: [String: String] = [:]
+        var names: Set<String> = []
+
+        for app in NSWorkspace.shared.runningApplications {
+            if let bid = app.bundleIdentifier, !bid.isEmpty {
+                bundleIDs.insert(bid)
+                if let name = app.localizedName, !name.isEmpty {
+                    namesByBundleID[bid] = name
+                }
+            }
+            if let name = app.localizedName, !name.isEmpty {
+                names.insert(name)
+            }
+            if let url = app.bundleURL {
+                execPaths.insert(url.path)
+            }
+            if let execURL = app.executableURL {
+                execPaths.insert(execURL.path)
+            }
+        }
+
+        return RunningAppSnapshot(
+            bundleIdentifiers: bundleIDs,
+            executablePaths: execPaths,
+            appNamesByBundleID: namesByBundleID,
+            appNames: names
+        )
+    }
+
+    private static func formatFullCheckupStatus(
+        assessment: MacHealthAssessment,
+        cleanupState: MacHealthCleanupCheckupState
+    ) -> String {
+        let healthPart = "Health \(assessment.score)/100 (\(assessment.verdict.label))"
+        switch cleanupState {
+        case .ready(let summary):
+            if summary.isEmpty {
+                return "Full Checkup finished: \(healthPart); no actionable cleanup items found."
+            }
+            let itemWord = summary.uniqueActionableCount == 1 ? "item" : "items"
+            return "Full Checkup finished: \(healthPart); \(Format.count(summary.uniqueActionableCount)) cleanup \(itemWord) (\(Format.bytes(summary.uniqueActionableBytes))) to review."
+        case .unavailable:
+            return "Full Checkup finished: \(healthPart); file cleanup scan unavailable."
+        case .failed:
+            return "Full Checkup finished: \(healthPart); file cleanup scan failed."
+        case .running, .notRun:
+            return "Checkup finished: \(healthPart)."
         }
     }
 
@@ -570,13 +803,18 @@ final class MacHealthController {
     }
 }
 
-/// Registers an unprivileged Carbon system-wide hotkey (Control-Option-Command-H) with no Accessibility prompt required.
+private enum MacHealthHotkeyRegistrationResult: Equatable {
+    case registered
+    case failed(OSStatus)
+}
+
+/// Registers an unprivileged Carbon system-wide hotkey only when enabled, with no Accessibility prompt required.
 private final class MacHealthGlobalHotkey {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var callback: (() -> Void)?
 
-    func register(onPress: @escaping () -> Void) {
+    func register(keyCode: UInt32, modifiers: UInt32, onPress: @escaping () -> Void) -> MacHealthHotkeyRegistrationResult {
         unregister()
         callback = onPress
 
@@ -598,12 +836,14 @@ private final class MacHealthGlobalHotkey {
             selfPtr,
             &eventHandlerRef
         )
-        guard handlerStatus == noErr else { return }
+        guard handlerStatus == noErr else {
+            unregister()
+            return .failed(handlerStatus)
+        }
 
-        let hotKeyID = EventHotKeyID(signature: 0x53524D48, id: 1) // 'SRMH'
-        let modifiers = UInt32(controlKey | optionKey | cmdKey)
+        let hotKeyID = EventHotKeyID(signature: 0x53524D48, id: 2)
         let status = RegisterEventHotKey(
-            UInt32(kVK_ANSI_H),
+            keyCode,
             modifiers,
             hotKeyID,
             GetApplicationEventTarget(),
@@ -612,7 +852,9 @@ private final class MacHealthGlobalHotkey {
         )
         if status != noErr {
             unregister()
+            return .failed(status)
         }
+        return .registered
     }
 
     func unregister() {

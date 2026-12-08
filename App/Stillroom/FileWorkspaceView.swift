@@ -132,7 +132,7 @@ struct FileWorkspaceView: View {
             }
 
             Section("Clean Up") {
-                ForEach(CleanupCategory.allCases.filter { !$0.isStorageJunkCategory && $0 != .appUninstall }) { category in
+                ForEach(CleanupCategory.allCases.filter { !$0.isStorageJunkCategory && $0 != .appUninstall && $0 != .manualTrash }) { category in
                     let bytes = controller.cleanupReport.reclaimableBytes(for: category)
                     sidebarRow(
                         category.title,
@@ -235,7 +235,8 @@ struct FileWorkspaceView: View {
                         Image(systemName: "bookmark.fill")
                     }
                     .buttonStyle(.plain)
-                    .help("Save this search")
+                    .keyboardShortcut("s", modifiers: [.command])
+                    .help("Save this search (⌘S)")
                     .popover(isPresented: $showSaveQueryPopover) {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("Save Search")
@@ -296,6 +297,16 @@ struct FileWorkspaceView: View {
             }
             .keyboardShortcut("r", modifiers: [.command])
             .help("Rescan selected scopes (⌘R)")
+
+            if controller.lastUndoableReceiptID != nil {
+                Button {
+                    controller.undoLastCleanup()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                }
+                .keyboardShortcut("z", modifiers: [.command])
+                .help("Put Back last moved items (⌘Z)")
+            }
 
             Button {
                 controller.inspectorVisible.toggle()
@@ -399,7 +410,7 @@ struct FileWorkspaceView: View {
                         .foregroundStyle(Palette.secondaryColor)
 
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
-                        ForEach(CleanupCategory.allCases.filter { $0 != .appUninstall }) { category in
+                        ForEach(CleanupCategory.allCases.filter { $0 != .appUninstall && $0 != .manualTrash }) { category in
                             let items = controller.cleanupReport.items(for: category).filter(\.isEligible)
                             let bytes = controller.cleanupReport.reclaimableBytes(for: category)
                             Button {
@@ -456,6 +467,13 @@ struct FileWorkspaceView: View {
                         .controlSize(.small)
                     Button("Reveal") { controller.revealInFinder(selected.path) }
                         .controlSize(.small)
+                    if controller.canTrashUserFile(selected) {
+                        Button("Move to Trash…") {
+                            controller.prepareTrashConfirmation(for: selected)
+                        }
+                        .controlSize(.small)
+                        .keyboardShortcut(.delete, modifiers: [.command])
+                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -495,6 +513,12 @@ struct FileWorkspaceView: View {
                         Button("Reveal in Finder") { controller.revealInFinder(entry.path) }
                         Button(controller.isFolderPinned(entry.parentDirectory) ? "Unpin Parent Folder" : "Pin Parent Folder") {
                             controller.togglePinFolder(path: entry.parentDirectory)
+                        }
+                        if controller.canTrashUserFile(entry) {
+                            Divider()
+                            Button("Move to Trash…", role: .destructive) {
+                                controller.prepareTrashConfirmation(for: entry)
+                            }
                         }
                     }
                 }
@@ -1096,6 +1120,11 @@ private struct FileWorkspaceInspectorView: View {
                         }
                         Button(controller.isFolderPinned(entry.parentDirectory) ? "Unpin Folder" : "Pin Folder") {
                             controller.togglePinFolder(path: entry.parentDirectory)
+                        }
+                        if controller.canTrashUserFile(entry) {
+                            Button("Move to Trash…", role: .destructive) {
+                                controller.prepareTrashConfirmation(for: entry)
+                            }
                         }
                     }
                     .controlSize(.small)

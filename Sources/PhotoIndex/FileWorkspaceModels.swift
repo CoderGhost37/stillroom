@@ -488,6 +488,7 @@ public enum CleanupCategory: String, CaseIterable, Codable, Hashable, Sendable, 
     case mailDownloads
     case orphanedAppData
     case appUninstall
+    case manualTrash
 
     public var id: String { rawValue }
 
@@ -508,6 +509,7 @@ public enum CleanupCategory: String, CaseIterable, Codable, Hashable, Sendable, 
         case .mailDownloads: return "Mail Downloads"
         case .orphanedAppData: return "Leftover App Data"
         case .appUninstall: return "App Uninstaller"
+        case .manualTrash: return "Selected Files"
         }
     }
 
@@ -528,6 +530,7 @@ public enum CleanupCategory: String, CaseIterable, Codable, Hashable, Sendable, 
         case .mailDownloads: return "Cached Mail attachment downloads"
         case .orphanedAppData: return "Verified bundle-ID folders from uninstalled apps untouched for 30+ days"
         case .appUninstall: return "Remove an app and its verified owned support files"
+        case .manualTrash: return "Explicitly selected user files reviewed before moving to Trash"
         }
     }
 
@@ -548,6 +551,7 @@ public enum CleanupCategory: String, CaseIterable, Codable, Hashable, Sendable, 
         case .mailDownloads: return "envelope.open"
         case .orphanedAppData: return "folder.badge.questionmark"
         case .appUninstall: return "trash.square"
+        case .manualTrash: return "trash"
         }
     }
 
@@ -557,7 +561,7 @@ public enum CleanupCategory: String, CaseIterable, Codable, Hashable, Sendable, 
              .deviceBackupsAndSoftware, .macOSInstallers, .mailDownloads, .orphanedAppData:
             return true
         case .duplicates, .oldScreenshots, .installers, .bigOldVideos,
-             .forgottenDownloads, .unusedApps, .appUninstall:
+             .forgottenDownloads, .unusedApps, .appUninstall, .manualTrash:
             return false
         }
     }
@@ -593,6 +597,7 @@ public enum CleanupSafetyBlock: Equatable, Hashable, Codable, Sendable {
     case osProtected
     case stillroomOwned
     case activeAppRunning(String)
+    case installedAppProtected(String)
     case permissionDenied
     case unknownSource
     case duplicateKeeperProtected
@@ -609,6 +614,7 @@ public enum CleanupSafetyBlock: Equatable, Hashable, Codable, Sendable {
         case .osProtected: return "Protected macOS or Apple system item."
         case .stillroomOwned: return "Protected Stillroom application data."
         case .activeAppRunning(let name): return "\(name) is currently running. Quit it before cleaning."
+        case .installedAppProtected(let bundleID): return "App \(bundleID) is currently installed on this Mac."
         case .permissionDenied: return "Insufficient permissions to move this item."
         case .unknownSource: return "Item is outside approved scan locations."
         case .duplicateKeeperProtected: return "Protected keeper copy for this duplicate cohort."
@@ -789,14 +795,41 @@ public struct CleanupAnalysisReport: Equatable, Sendable {
         return itemsByCategory[category] ?? []
     }
 
+    public static var actionableCategories: [CleanupCategory] {
+        CleanupCategory.allCases.filter { $0 != .appUninstall && $0 != .manualTrash }
+    }
+
+    public func uniqueEligibleBytesByPath(for category: CleanupCategory) -> [String: Int64] {
+        var bytesByPath: [String: Int64] = [:]
+        for item in items(for: category) where item.isEligible {
+            let normalizedPath = FileWorkspacePaths.normalize(item.path)
+            guard !normalizedPath.isEmpty else { continue }
+            let size = max(0, item.byteSize)
+            bytesByPath[normalizedPath] = max(bytesByPath[normalizedPath] ?? 0, size)
+        }
+        return bytesByPath
+    }
+
+    public func uniqueEligibleBytesByPath() -> [String: Int64] {
+        var bytesByPath: [String: Int64] = [:]
+        for category in Self.actionableCategories {
+            for (path, size) in uniqueEligibleBytesByPath(for: category) {
+                bytesByPath[path] = max(bytesByPath[path] ?? 0, size)
+            }
+        }
+        return bytesByPath
+    }
+
     public func reclaimableBytes(for category: CleanupCategory) -> Int64 {
-        items(for: category).filter(\.isEligible).reduce(0) { $0 + $1.byteSize }
+        uniqueEligibleBytesByPath(for: category).values.reduce(0, +)
+    }
+
+    public var uniqueReclaimableItemCount: Int {
+        uniqueEligibleBytesByPath().count
     }
 
     public var totalReclaimableBytes: Int64 {
-        CleanupCategory.allCases
-            .filter { $0 != .appUninstall }
-            .reduce(0) { $0 + reclaimableBytes(for: $1) }
+        uniqueEligibleBytesByPath().values.reduce(0, +)
     }
 }
 

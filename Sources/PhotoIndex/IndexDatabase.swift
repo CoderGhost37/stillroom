@@ -450,6 +450,11 @@ public final class IndexDatabase: Sendable {
                 table.add(column: "isFavorite", .boolean).notNull().defaults(to: false)
             }
         }
+        migrator.registerMigration("v6-saved-search") { database in
+            for statement in SavedSearchSchema.statements {
+                try database.execute(sql: statement)
+            }
+        }
         return migrator
     }
 }

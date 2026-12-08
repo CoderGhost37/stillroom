@@ -1,8 +1,8 @@
 # Stillroom
 
-Stillroom is a native Mac app that shows photos, videos, screenshots, and screen recordings that already live on that Mac. It reads them in place. It does not move, rename, modify, or delete your files, and it does not upload them.
+Stillroom is a native Mac app that shows photos, videos, screenshots, and screen recordings that already live on that Mac, alongside opt-in Files & Clean Up tools. The photo library reads media in place without modifying or deleting originals and never uploads files. In the separate Files & Clean Up workspace, user-confirmed cleanup actions move approved items to macOS Trash or Stillroom's 30-day Holding Vault (never permanently deleting or overwriting) and record durable local receipts for Put Back.
 
-This version is the library, local conversion and PDF tools, search, a place map, people and pets, highlights, duplicate groups, a locked Hidden album, iPhone import, and WebP export. It reads files in place, and when you convert, export, or import from a device it writes a new file. Search reads text on the Mac and, if you install the description model, ranks pictures by that description. Faces, pets, labels, and duplicate prints are computed on the Mac. Nothing is uploaded.
+This version is the library, local conversion and PDF tools, search, a place map, people and pets, highlights, duplicate groups, a locked Hidden album, iPhone import, WebP export, and Files & Clean Up. The photo library reads files in place, and when you convert, export, or import from a device it writes a new file. Search reads text on the Mac and, if you install the description model, ranks pictures by that description. Faces, pets, labels, and duplicate prints are computed on the Mac. Nothing is uploaded.
 
 Optional Screenshot Actions add a floating preview after macOS saves a new screenshot, with Copy, Annotate, Save a Copy, and dragging into other apps. The editor saves new PNGs with crop, arrows, text, and solid redaction.
 
@@ -146,7 +146,23 @@ Stillroom builds stories from the index: For you, On this day, each earlier year
 
 ## Duplicates
 
-Duplicates, in the media types, groups exact copies by content hash and similar photos by the distance between image feature prints. Each group shows its count. You can open a photo or reveal it in Finder. There is no delete button. Stillroom does not remove files.
+Duplicates in the photo library groups exact copies by content hash and similar photos by the distance between image feature prints. Each group shows its count. You can open a photo or reveal it in Finder. The photo library Duplicates view itself has no delete button. For opt-in cleanup of byte-confirmed duplicate files across user folders, use **Files & Clean Up**.
+
+## Files & Clean Up
+
+Open **Files & Clean Up** from the Utilities section in the sidebar (`⇧⌘K`) or launch **Quick File Search** (`⌥⌘F` or the menu bar icon).
+
+- **Disk catalog and search.** Scans selected user scopes (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Movies`, `Music`, `Applications`, or custom folders) asynchronously without following symlinks, entering opaque packages or Photos libraries, or exposing Stillroom Hidden media. Summarizes counts and sizes by kind, groups downloads by safe `kMDItemWhereFroms` origin host, plays audio inline, previews documents/videos/images, supports Finder inspector shortcuts (`Space`, `⌘I`, `⇧⌘C`, `⌃⌘T`), pinned folders, and saved queries.
+- **Clean Up categories.** Identifies byte-confirmed duplicates (50 KB+ with a protected keeper per cohort), old screenshots (30 days), installers (older than 2 weeks), big old videos (>100 MB, 6 calendar months since last use), forgotten downloads (3 calendar months since both last use and modification), unused apps (6 calendar months since last use, preferring actual last-use metadata), user/browser/developer caches, logs, device backups and software, macOS installers, Mail downloads, and app uninstallation with strictly owned support data.
+- **Safety, confirmation, and Undo.** Nothing is moved automatically. Every batch requires explicit opt-in selection and confirmation showing exact count, names, sizes, and destination. Each item is re-validated live at confirmation against running apps, OS/Apple protection, Stillroom data, Photos libraries, Hidden media (including hidden descendants), symlinks, permissions, and file/directory identity drift. Stillroom never permanently deletes or overwrites files: items move to macOS Trash or a 30-day Holding Vault (for sensitive support data and device backups), with durable atomic receipts written before and after each move and safe no-overwrite Put Back.
+
+## Mac Health and Full Checkup
+
+Open **Mac Health** from the **Mac Health** menu (`⇧⌘H`) or from the **Menu Bar Vitals** popover.
+
+- **Live vitals and local history.** Samples CPU and per-core load, memory pressure and swap, disk availability and SMART status, thermal pressure, fans and available hardware temperature sensors, battery state, network throughput, sleep assertions, security posture (FileVault, Gatekeeper, Application Firewall), Time Machine, Software Update settings, recent crash and panic reports, launch agents and daemons, and grouped user processes with AI agent detection. Process load balancing uses reversible macOS background scheduling (`PRIO_DARWIN_BG`) after verifying PID identity and excludes system, root, other-user, protected desktop, and Stillroom processes. Samples are stored locally in `~/Library/Application Support/Stillroom/mac-health-history.sqlite` for Hour, Day, Week, and Month charts, including single-point first-launch samples.
+- **Run Full Checkup.** Choose **Run Full Checkup** from the **Mac Health** window, the **Mac Health** menu, or the **Menu Bar Vitals** popover. A full checkup refreshes system health probes and runs an explicit read-only scan of your enabled **Files & Clean Up** scopes (plus **Storage & Junk** when enabled). Normal background health polling never scans your files. The report shows actionable item counts and bytes per category with unique-by-path totals, displays running, empty, unavailable, or error states accurately, and fails closed if Stillroom's Hidden album index cannot be read. Selecting **Review in Files & Clean Up** opens that category in **Files & Clean Up** without preselecting, preauthorizing, or moving any files.
+- **Quick File Search and global hotkey.** Open **Quick File Search…** from the **Menu Bar Vitals** popover, **Quick Vitals & File Search…** from the **Mac Health** menu, or **Quick Search** in the **Mac Health** window to open a floating panel that shows live vitals alongside quick file search. **Global Hotkey (⌃⌥Space)** is off by default and registers `Control-Option-Space` only when you turn it on. If macOS or another app already claims `Control-Option-Space`, Stillroom reports the conflict and keeps the toggle off.
 
 ## Hidden
 

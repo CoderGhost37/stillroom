@@ -195,6 +195,332 @@ final class SearchTests: XCTestCase {
         XCTAssertTrue(TextHighlight.matches(text: "Receipt total", tokens: ["rece"]))
         XCTAssertFalse(TextHighlight.matches(text: "Receipt", tokens: []))
     }
+
+    func testStructuredSearchParsingCoversMediaKindsByteBoundsAndLegacyQueries() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2024, month: 6, day: 15, hour: 12)))
+
+        let brello = SearchPlan.parse("videos bigger than 400 MB", now: now, calendar: calendar)
+        XCTAssertTrue(brello.isActive)
+        XCTAssertFalse(brello.matchesNothing)
+        XCTAssertEqual(brello.mediaKinds, [.video])
+        XCTAssertEqual(brello.fileSizeRange, FileSizeRange(minimum: FileSizeBound(bytes: 400_000_000, inclusive: false)))
+        XCTAssertTrue(brello.tokens.isEmpty)
+        XCTAssertNil(brello.semanticQuery)
+        XCTAssertEqual(brello.interpretedFilters, [
+            .mediaKinds([.video]),
+            .fileSize(FileSizeRange(minimum: FileSizeBound(bytes: 400_000_000, inclusive: false)))
+        ])
+
+        XCTAssertEqual(SearchPlan.parse("video").mediaKinds, [.video])
+        XCTAssertEqual(SearchPlan.parse("movies").mediaKinds, [.video])
+        XCTAssertEqual(SearchPlan.parse("photo").mediaKinds, [.photo])
+        XCTAssertEqual(SearchPlan.parse("pictures").mediaKinds, [.photo])
+        XCTAssertEqual(SearchPlan.parse("images").mediaKinds, [.photo])
+        XCTAssertEqual(SearchPlan.parse("screenshot").mediaKinds, [.screenshot])
+        XCTAssertEqual(SearchPlan.parse("screen shots").mediaKinds, [.screenshot])
+        XCTAssertEqual(SearchPlan.parse("screen recording").mediaKinds, [.screenRecording])
+        XCTAssertEqual(SearchPlan.parse("screen recordings").mediaKinds, [.screenRecording])
+
+        let decimalGB = SearchPlan.parse("video larger than 1.5 GB", now: now, calendar: calendar)
+        XCTAssertEqual(decimalGB.fileSizeRange?.minimum, FileSizeBound(bytes: 1_500_000_000, inclusive: false))
+        let exactDecimal = SearchPlan.parse("over 0.3 MB", now: now, calendar: calendar)
+        XCTAssertEqual(exactDecimal.fileSizeRange?.minimum, FileSizeBound(bytes: 300_000, inclusive: false))
+        let attached = SearchPlan.parse("videos >=400MB", now: now, calendar: calendar)
+        XCTAssertEqual(attached.fileSizeRange?.minimum, FileSizeBound(bytes: 400_000_000, inclusive: true))
+        let kilobytes = SearchPlan.parse("under 500 kilobytes", now: now, calendar: calendar)
+        XCTAssertEqual(kilobytes.fileSizeRange?.maximum, FileSizeBound(bytes: 500_000, inclusive: false))
+        let binaryUnit = SearchPlan.parse("at least 2 MiB", now: now, calendar: calendar)
+        XCTAssertEqual(binaryUnit.fileSizeRange?.minimum, FileSizeBound(bytes: 2_097_152, inclusive: true))
+        let between = SearchPlan.parse("between 10 MB and 100 MB", now: now, calendar: calendar)
+        XCTAssertEqual(
+            between.fileSizeRange,
+            FileSizeRange(
+                minimum: FileSizeBound(bytes: 10_000_000, inclusive: true),
+                maximum: FileSizeBound(bytes: 100_000_000, inclusive: true)
+            )
+        )
+
+        let combined = SearchPlan.parse(
+            "photos and videos from june 2024 bigger than 10 MB and smaller than 1.5 GB lisbon",
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertEqual(combined.mediaKinds, [.photo, .video])
+        XCTAssertEqual(combined.tokens, ["lisbon"])
+        XCTAssertEqual(combined.semanticQuery, "lisbon")
+        XCTAssertEqual(combined.dateTokens, ["june", "2024"])
+        XCTAssertNotNil(combined.dateRange)
+        XCTAssertEqual(
+            combined.fileSizeRange,
+            FileSizeRange(
+                minimum: FileSizeBound(bytes: 10_000_000, inclusive: false),
+                maximum: FileSizeBound(bytes: 1_500_000_000, inclusive: false)
+            )
+        )
+
+        let notAYear = SearchPlan.parse("videos over 2000 KB", now: now, calendar: calendar)
+        XCTAssertNil(notAYear.dateRange)
+        XCTAssertEqual(notAYear.fileSizeRange?.minimum, FileSizeBound(bytes: 2_000_000, inclusive: false))
+
+        let contradictory = SearchPlan.parse("videos bigger than 500 MB and smaller than 100 MB", now: now, calendar: calendar)
+        XCTAssertTrue(contradictory.matchesNothing)
+        XCTAssertTrue(contradictory.interpretedFilters.contains(.conflict))
+
+        let strictEqual = SearchPlan.parse("videos > 400 MB < 400 MB", now: now, calendar: calendar)
+        XCTAssertTrue(strictEqual.matchesNothing)
+
+        let exactBound = SearchPlan.parse("videos >= 400 MB <= 400 MB", now: now, calendar: calendar)
+        XCTAssertFalse(exactBound.matchesNothing)
+        XCTAssertEqual(exactBound.fileSizeRange?.contains(400_000_000), true)
+        XCTAssertEqual(exactBound.fileSizeRange?.contains(399_999_999), false)
+
+        let quoted = SearchPlan.parse("\"video\" cover", now: now, calendar: calendar)
+        XCTAssertTrue(quoted.mediaKinds.isEmpty)
+        XCTAssertEqual(quoted.tokens, ["video", "cover"])
+
+        let bareSizeText = SearchPlan.parse("400 MB", now: now, calendar: calendar)
+        XCTAssertNil(bareSizeText.fileSizeRange)
+        XCTAssertEqual(bareSizeText.tokens, ["400", "mb"])
+
+        XCTAssertEqual(SearchPlan.parse("bread and butter").tokens, ["bread", "and", "butter"])
+        XCTAssertEqual(SearchPlan.parse("man in black").tokens, ["man", "in", "black"])
+    }
+
+    func testStructuredSearchEnforcesConstraintsAcrossTextSemanticHiddenAndSourceScopes() throws {
+        let database = try IndexDatabase.inMemory()
+        try saveDesk(database)
+        let downloads = Source(id: "downloads", kind: .downloads, displayName: "Downloads", rootPath: "/downloads", bookmarkData: nil, enabled: false, lastScanAt: nil)
+        try database.save(source: downloads)
+
+        let june = localDate(year: 2024, month: 6, day: 15)
+        try database.applyChanges(inserted: [
+            asset(id: "big-undated-video", source: "desk", path: "/desk/undated.mov", created: nil, kind: .video, size: 500_000_000),
+            asset(id: "exact-400mb-video", source: "desk", path: "/desk/exact.mov", created: june, kind: .video, size: 400_000_000),
+            asset(id: "small-video", source: "desk", path: "/desk/small.mov", created: june, kind: .video, size: 100_000_000),
+            asset(id: "big-photo", source: "desk", path: "/desk/sunset.jpg", created: june, kind: .photo, size: 600_000_000),
+            asset(id: "hidden-video", source: "desk", path: "/desk/secret.mov", created: june, kind: .video, size: 700_000_000),
+            asset(id: "disabled-source-video", source: "downloads", path: "/downloads/large.mov", created: june, kind: .video, size: 800_000_000),
+            asset(id: "unknown-size-video", source: "desk", path: "/desk/nosize.mov", created: june, kind: .video, size: nil)
+        ], updated: [], deletedIDs: [])
+        try database.setHidden(true, assetIDs: ["hidden-video"])
+        try database.replaceTextHits(assetID: "big-photo", contentToken: "h:p", observations: [observation("sunset")])
+
+        for id in ["exact-400mb-video", "small-video", "big-photo", "hidden-video", "disabled-source-video", "unknown-size-video"] {
+            try database.saveEmbedding(assetID: id, modelID: "test-model", values: [1, 0], contentToken: "h:\(id)")
+        }
+        try database.saveEmbedding(assetID: "big-undated-video", modelID: "test-model", values: [0, 1], contentToken: "h:big-undated-video")
+
+        let over400 = try database.searchLibrary(
+            plan: SearchPlan.parse("videos bigger than 400 MB"),
+            scope: LibraryQuery(sourceIDs: ["desk"])
+        )
+        XCTAssertEqual(over400.map(\.asset.id), ["big-undated-video"])
+
+        let atLeast400 = try database.searchLibrary(
+            plan: SearchPlan.parse("videos at least 400 MB"),
+            scope: LibraryQuery(sourceIDs: ["desk"])
+        )
+        XCTAssertEqual(atLeast400.map(\.asset.id), ["exact-400mb-video", "big-undated-video"])
+
+        let semanticOver400 = try database.searchLibrary(
+            plan: SearchPlan.parse("videos bigger than 400 MB"),
+            scope: LibraryQuery(sourceIDs: ["desk"]),
+            queryVector: [1, 0],
+            embeddingModelID: "test-model"
+        )
+        XCTAssertEqual(semanticOver400.map(\.asset.id), ["big-undated-video"])
+
+        let semanticFiltered = try database.searchLibrary(
+            plan: SearchPlan.parse("sunset videos bigger than 400 MB"),
+            scope: LibraryQuery(sourceIDs: ["desk"]),
+            queryVector: [1, 0],
+            embeddingModelID: "test-model"
+        )
+        XCTAssertTrue(semanticFiltered.isEmpty)
+
+        let hiddenOnly = try database.searchLibrary(
+            plan: SearchPlan.parse("videos bigger than 400 MB"),
+            scope: LibraryQuery(sourceIDs: ["desk", "downloads"], visibility: .hidden),
+            queryVector: [1, 0],
+            embeddingModelID: "test-model"
+        )
+        XCTAssertEqual(hiddenOnly.map(\.asset.id), ["hidden-video"])
+
+        let mismatchedScope = try database.searchLibrary(
+            plan: SearchPlan.parse("videos bigger than 400 MB"),
+            scope: LibraryQuery(sourceIDs: ["desk"], mediaKind: .photo)
+        )
+        XCTAssertTrue(mismatchedScope.isEmpty)
+    }
+
+    func testSearchPaginationAndRankingOrder() throws {
+        let database = try IndexDatabase.inMemory()
+        try saveDesk(database)
+        try database.applyChanges(inserted: [
+            asset(id: "v1", source: "desk", path: "/desk/v1.mov", created: localDate(year: 2024, month: 1, day: 1), kind: .video, size: 410_000_000),
+            asset(id: "v2", source: "desk", path: "/desk/v2.mov", created: localDate(year: 2024, month: 2, day: 1), kind: .video, size: 420_000_000),
+            asset(id: "v3", source: "desk", path: "/desk/v3.mov", created: localDate(year: 2024, month: 3, day: 1), kind: .video, size: 430_000_000),
+            asset(id: "v4", source: "desk", path: "/desk/v4.mov", created: localDate(year: 2024, month: 4, day: 1), kind: .video, size: 440_000_000),
+            asset(id: "v5", source: "desk", path: "/desk/v5.mov", created: localDate(year: 2024, month: 5, day: 1), kind: .video, size: 450_000_000)
+        ], updated: [], deletedIDs: [])
+        try database.replaceTextHits(assetID: "v2", contentToken: "h:v2", observations: [observation("keynote")])
+        try database.saveEmbedding(assetID: "v4", modelID: "test-model", values: [1, 0], contentToken: "h:v4")
+        try database.saveEmbedding(assetID: "v2", modelID: "test-model", values: [0, 1], contentToken: "h:v2")
+
+        let plan = SearchPlan.parse("videos bigger than 400 MB")
+        let scope = LibraryQuery(sourceIDs: ["desk"])
+        let all = try database.searchLibrary(plan: plan, scope: scope)
+        XCTAssertEqual(all.map(\.asset.id), ["v5", "v4", "v3", "v2", "v1"])
+
+        let page1 = try database.searchLibrary(plan: plan, scope: scope, limit: 2, offset: 0)
+        let page2 = try database.searchLibrary(plan: plan, scope: scope, limit: 2, offset: 2)
+        let page3 = try database.searchLibrary(plan: plan, scope: scope, limit: 2, offset: 4)
+        let page4 = try database.searchLibrary(plan: plan, scope: scope, limit: 2, offset: 6)
+        XCTAssertEqual(page1.map(\.asset.id), ["v5", "v4"])
+        XCTAssertEqual(page2.map(\.asset.id), ["v3", "v2"])
+        XCTAssertEqual(page3.map(\.asset.id), ["v1"])
+        XCTAssertTrue(page4.isEmpty)
+
+        let mixedPlan = SearchPlan.parse("keynote videos bigger than 400 MB")
+        let mixedPage1 = try database.searchLibrary(
+            plan: mixedPlan,
+            scope: scope,
+            queryVector: [1, 0],
+            embeddingModelID: "test-model",
+            limit: 1,
+            offset: 0
+        )
+        let mixedPage2 = try database.searchLibrary(
+            plan: mixedPlan,
+            scope: scope,
+            queryVector: [1, 0],
+            embeddingModelID: "test-model",
+            limit: 1,
+            offset: 1
+        )
+        XCTAssertEqual(mixedPage1.map(\.asset.id), ["v2"])
+        XCTAssertEqual(mixedPage2.map(\.asset.id), ["v4"])
+    }
+
+    func testSavedSearchesPersistReevaluateOnReopenAndScopeCommandS() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("stillroom-saved-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let dbPath = directory.appendingPathComponent("index.sqlite").path
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let day1 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2024, month: 6, day: 15, hour: 12)))
+        let day2 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2024, month: 6, day: 16, hour: 12)))
+
+        let bigVideosSaved = SavedSearch(id: "saved-videos", title: "Big Videos", query: "videos bigger than 400 MB", createdAt: day1, updatedAt: day1)
+        let todaySaved = SavedSearch(id: "saved-today", title: "Today", query: "today", createdAt: day1.addingTimeInterval(10), updatedAt: day1.addingTimeInterval(10))
+        let scopedSaved = SavedSearch(id: "saved-scoped", title: "Desk Shots", query: "screenshots", sourceID: "desk", createdAt: day1.addingTimeInterval(20), updatedAt: day1.addingTimeInterval(20))
+
+        do {
+            let db = try IndexDatabase(path: dbPath)
+            try saveDesk(db)
+            try db.applyChanges(inserted: [
+                asset(id: "v-old", source: "desk", path: "/desk/old.mov", created: day1, kind: .video, size: 600_000_000),
+                asset(id: "s-desk", source: "desk", path: "/desk/shot.png", created: day1, kind: .screenshot, size: 200_000)
+            ], updated: [], deletedIDs: [])
+            try db.saveSavedSearch(bigVideosSaved)
+            try db.saveSavedSearch(todaySaved)
+            try db.saveSavedSearch(scopedSaved)
+        }
+
+        let reopened = try IndexDatabase(path: dbPath)
+        let listed = try reopened.savedSearches()
+        XCTAssertEqual(listed.map(\.id), ["saved-scoped", "saved-today", "saved-videos"])
+
+        try reopened.applyChanges(inserted: [
+            asset(id: "v-new", source: "desk", path: "/desk/new.mov", created: day2, kind: .video, size: 500_000_000)
+        ], updated: [], deletedIDs: [])
+        try reopened.setHidden(true, assetIDs: ["v-old"])
+
+        let rerunVideos = try reopened.executeSavedSearch(bigVideosSaved, enabledSourceIDs: ["desk"], now: day2, calendar: calendar)
+        XCTAssertEqual(rerunVideos.map(\.asset.id), ["v-new"])
+
+        let rerunTodayOnDay2 = try reopened.executeSavedSearch(todaySaved, enabledSourceIDs: ["desk"], now: day2, calendar: calendar)
+        XCTAssertEqual(rerunTodayOnDay2.map(\.asset.id), ["v-new"])
+
+        let scopedDisabled = try reopened.executeSavedSearch(scopedSaved, enabledSourceIDs: [], now: day2, calendar: calendar)
+        XCTAssertTrue(scopedDisabled.isEmpty)
+        let scopedEnabled = try reopened.executeSavedSearch(scopedSaved, enabledSourceIDs: ["desk"], now: day2, calendar: calendar)
+        XCTAssertEqual(scopedEnabled.map(\.asset.id), ["s-desk"])
+
+        try reopened.deleteSavedSearch(id: "saved-today")
+        let afterDelete = try IndexDatabase(path: dbPath)
+        XCTAssertEqual(try afterDelete.savedSearches().map(\.id), ["saved-scoped", "saved-videos"])
+
+        let validPlan = SearchPlan.parse("videos bigger than 400 MB")
+        let conflictPlan = SearchPlan.parse("videos > 500 MB < 100 MB")
+        XCTAssertTrue(SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: true,
+            isHiddenContext: false,
+            hasPresentedSheet: false,
+            isPlayingMemory: false,
+            isViewerOpen: false,
+            plan: validPlan
+        ))
+        XCTAssertFalse(SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: false,
+            isHiddenContext: false,
+            hasPresentedSheet: false,
+            isPlayingMemory: false,
+            isViewerOpen: false,
+            plan: validPlan
+        ))
+        XCTAssertFalse(SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: true,
+            isHiddenContext: true,
+            hasPresentedSheet: false,
+            isPlayingMemory: false,
+            isViewerOpen: false,
+            plan: validPlan
+        ))
+        XCTAssertFalse(SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: true,
+            isHiddenContext: false,
+            hasPresentedSheet: true,
+            isPlayingMemory: false,
+            isViewerOpen: false,
+            plan: validPlan
+        ))
+        XCTAssertFalse(SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: true,
+            isHiddenContext: false,
+            hasPresentedSheet: false,
+            isPlayingMemory: true,
+            isViewerOpen: false,
+            plan: validPlan
+        ))
+        XCTAssertFalse(SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: true,
+            isHiddenContext: false,
+            hasPresentedSheet: false,
+            isPlayingMemory: false,
+            isViewerOpen: true,
+            plan: validPlan
+        ))
+        XCTAssertFalse(SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: true,
+            isHiddenContext: false,
+            hasPresentedSheet: false,
+            isPlayingMemory: false,
+            isViewerOpen: false,
+            plan: conflictPlan
+        ))
+        XCTAssertFalse(SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: true,
+            isHiddenContext: false,
+            hasPresentedSheet: false,
+            isPlayingMemory: false,
+            isViewerOpen: false,
+            plan: .inactive
+        ))
+    }
 }
 
 final class EmbeddingTests: XCTestCase {
@@ -291,9 +617,22 @@ private func photo(
     kind: MediaKind = .photo,
     hash: String? = nil
 ) -> Asset {
+    asset(id: id, source: "desk", path: path, created: created, place: place, kind: kind, size: 100, hash: hash)
+}
+
+private func asset(
+    id: String,
+    source: String,
+    path: String,
+    created: Date? = nil,
+    place: String? = nil,
+    kind: MediaKind = .photo,
+    size: Int64? = 100,
+    hash: String? = nil
+) -> Asset {
     Asset(
         id: id,
-        sourceID: "desk",
+        sourceID: source,
         filePath: path,
         photosLocalIdentifier: nil,
         mediaKind: kind,
@@ -301,8 +640,8 @@ private func photo(
         modifiedAt: created,
         pixelWidth: 20,
         pixelHeight: 10,
-        fileSize: 100,
-        duration: kind == .video ? 3 : nil,
+        fileSize: size,
+        duration: kind == .video || kind == .screenRecording ? 3 : nil,
         latitude: nil,
         longitude: nil,
         placeName: place,

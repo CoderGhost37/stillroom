@@ -59,6 +59,10 @@ struct RootView: View {
         .background {
             QuickLookHost(bridge: model.quickLook)
                 .frame(width: 0, height: 0)
+            LibraryWindowKeyObserver { isKey in
+                model.isLibraryWindowKey = isKey
+            }
+            .frame(width: 0, height: 0)
         }
         .onChange(of: model.searchText) { _, text in
             model.searchChanged()
@@ -606,6 +610,18 @@ private struct SearchSuggestionPanel: View {
                 ) {
                     dismiss()
                 }
+                let livePlan = model.liveSearchPlan
+                if livePlan.hasStructuredFilters {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("INTERPRETED AS")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Palette.secondaryColor)
+                        InterpretedFilterStrip(plan: livePlan, scopeChip: model.searchScopeChip)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
+                }
                 grouped("People", tokens: model.searchSuggestions.filter { $0.kind == .person })
                 grouped("Places", tokens: model.searchSuggestions.filter { $0.kind == .place })
                 grouped("Dates", tokens: model.searchSuggestions.filter { $0.kind == .date })
@@ -613,7 +629,7 @@ private struct SearchSuggestionPanel: View {
                 Divider().padding(.top, 6)
                 VStack(alignment: .leading, spacing: 3) {
                     Label("Search stays on this Mac", systemImage: "lock")
-                    Text("Try a description, like dogs at the beach")
+                    Text("Try “videos bigger than 400 MB” · Press ⌘S to save")
                 }
                 .font(StillroomFont.caption)
                 .foregroundStyle(Palette.secondaryColor)
@@ -750,5 +766,106 @@ private struct SearchSuggestionPanel: View {
             .padding(.horizontal, 6)
         }
         .buttonStyle(.plain)
+    }
+}
+
+struct InterpretedFilterStrip: View {
+    var plan: SearchPlan
+    var scopeChip: (symbol: String, title: String)?
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if let scopeChip {
+                    chip(symbol: scopeChip.symbol, title: scopeChip.title, tint: Palette.secondaryColor, fill: Palette.inkColor.opacity(0.06), border: Palette.borderColor)
+                }
+                ForEach(plan.interpretedFilters) { item in
+                    let label = Format.searchFilterLabel(item)
+                    if label.isConflict {
+                        chip(symbol: label.symbol, title: label.title, tint: .orange, fill: Color.orange.opacity(0.14), border: Color.orange.opacity(0.35))
+                    } else {
+                        chip(symbol: label.symbol, title: label.title, tint: Palette.accentColor, fill: Palette.accentColor.opacity(0.12), border: Palette.accentColor.opacity(0.24))
+                    }
+                }
+            }
+        }
+    }
+
+    private func chip(symbol: String, title: String, tint: Color, fill: Color, border: Color) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(tint)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Palette.inkColor)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(fill, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(border, lineWidth: 1)
+        }
+    }
+}
+
+private struct LibraryWindowKeyObserver: NSViewRepresentable {
+    var onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> KeyWindowObserverView {
+        let view = KeyWindowObserverView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ nsView: KeyWindowObserverView, context: Context) {
+        nsView.onChange = onChange
+        nsView.reportCurrentState()
+    }
+}
+
+private final class KeyWindowObserverView: NSView {
+    var onChange: ((Bool) -> Void)?
+    private var tokens: [NSObjectProtocol] = []
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        clearObservers()
+        guard let window else {
+            onChange?(false)
+            return
+        }
+        let center = NotificationCenter.default
+        tokens.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.onChange?(true)
+            }
+        })
+        tokens.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.onChange?(false)
+            }
+        })
+        reportCurrentState()
+    }
+
+    func reportCurrentState() {
+        let isKey = window?.isKeyWindow ?? false
+        DispatchQueue.main.async { [weak self] in
+            self?.onChange?(isKey)
+        }
+    }
+
+    private func clearObservers() {
+        let center = NotificationCenter.default
+        for token in tokens {
+            center.removeObserver(token)
+        }
+        tokens.removeAll()
+    }
+
+    deinit {
+        clearObservers()
     }
 }

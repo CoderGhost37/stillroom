@@ -217,19 +217,25 @@ extension IndexDatabase {
         scope: LibraryQuery,
         queryVector: [Float]? = nil,
         embeddingModelID: String = ClipModel.id,
-        limit: Int = SearchRanker.resultLimit
+        limit: Int = SearchRanker.resultLimit,
+        offset: Int = 0
     ) throws -> [RankedAsset] {
-        guard plan.isActive, !plan.matchesNothing, limit > 0 else { return [] }
-        let evidence = try searchEvidence(plan: plan, scope: scope)
+        guard plan.isActive, !plan.matchesNothing, limit > 0, offset >= 0 else { return [] }
+        guard let constraintSQL = Self.searchConstraintClause(scope: scope, plan: plan, includeDateRange: false) else {
+            return []
+        }
+        let (evidence, createdDates) = try searchEvidence(plan: plan, constraintSQL: constraintSQL)
         let textScores = SearchRanker.textScores(evidence)
         var semanticScores: [String: Double] = [:]
         var semanticWeight = 0.0
-        if let queryVector, !queryVector.isEmpty {
-            let corpus = try embeddings(modelID: embeddingModelID, scope: scope)
+        if let queryVector, !queryVector.isEmpty,
+           let semanticSQL = Self.searchConstraintClause(scope: scope, plan: plan, includeDateRange: true) {
+            let corpus = try embeddings(modelID: embeddingModelID, constraintSQL: semanticSQL)
+            let desiredNeighbors = max(SearchRanker.semanticNeighbors, offset + limit)
             let neighbors = EmbeddingMath.topK(
                 query: queryVector,
                 corpus: corpus,
-                k: min(SearchRanker.semanticNeighbors, max(corpus.count, 1))
+                k: min(desiredNeighbors, max(corpus.count, 1))
             )
             for item in neighbors {
                 let unit = SearchRanker.semanticUnit(cosine: item.cosine)
@@ -244,7 +250,9 @@ extension IndexDatabase {
             semanticScores: semanticScores,
             textWeight: SearchRanker.defaultTextWeight,
             semanticWeight: semanticWeight,
-            limit: limit
+            limit: limit,
+            offset: offset,
+            createdDates: createdDates
         )
         guard !ranked.isEmpty else { return [] }
         let assets = try assetsByID(ranked.map(\.assetID))
@@ -305,49 +313,68 @@ extension IndexDatabase {
         }
     }
 
-    private func searchEvidence(plan: SearchPlan, scope: LibraryQuery) throws -> [SearchEvidence] {
-        guard plan.isActive, !plan.matchesNothing, let scopeSQL = Self.scopeClause(scope) else { return [] }
-        return try db.read { database in
-            let dated = try Self.creationDates(database, scopeSQL: scopeSQL)
+    private func searchEvidence(
+        plan: SearchPlan,
+        constraintSQL: (String, StatementArguments)
+    ) throws -> ([SearchEvidence], [String: Date]) {
+        try db.read { database in
+            let candidates = try Self.searchCandidates(database, scopeSQL: constraintSQL)
+            guard !candidates.ids.isEmpty else { return ([], [:]) }
             if plan.tokens.isEmpty {
-                return try Self.dateOnlyEvidence(database, plan: plan, scopeSQL: scopeSQL, dated: dated)
+                if plan.dateRange != nil || !plan.dateTokens.isEmpty {
+                    let evidence = try Self.dateOnlyEvidence(
+                        database,
+                        plan: plan,
+                        scopeSQL: constraintSQL,
+                        dated: candidates.dated
+                    )
+                    return (evidence, candidates.dated)
+                }
+                let evidence = candidates.ids.map { id in
+                    SearchEvidence(assetID: id, matchedFilter: true)
+                }
+                return (evidence, candidates.dated)
             }
             let matches = try plan.tokens.map { token in
-                try Self.tokenMatches(database, token: token, scopeSQL: scopeSQL)
+                try Self.tokenMatches(database, token: token, scopeSQL: constraintSQL)
             }
-            guard var ids = matches.first?.any else { return [] }
+            guard var ids = matches.first?.any else { return ([], candidates.dated) }
             for item in matches.dropFirst() {
                 ids.formIntersection(item.any)
             }
             let range = plan.dateRange
             if let range {
                 ids = ids.filter { id in
-                    guard let created = dated[id] else { return false }
+                    guard let created = candidates.dated[id] else { return false }
                     return range.contains(created)
                 }
             }
-            return ids.map { id in
-                Self.evidence(id: id, tokens: matches, inRange: range != nil)
+            let evidence = ids.map { id in
+                Self.evidence(id: id, tokens: matches, inRange: range != nil, matchedFilter: plan.hasStructuredFilters)
             }
+            return (evidence, candidates.dated)
         }
     }
 
     public func embeddingVectors(modelID: String, scope: LibraryQuery) throws -> [EmbeddedAsset] {
-        try embeddings(modelID: modelID, scope: scope)
+        guard let scopeSQL = Self.scopeClause(scope) else { return [] }
+        return try embeddings(modelID: modelID, constraintSQL: scopeSQL)
     }
 
-    private func embeddings(modelID: String, scope: LibraryQuery) throws -> [EmbeddedAsset] {
-        guard let scopeSQL = Self.scopeClause(scope) else { return [] }
-        return try db.read { database in
+    private func embeddings(
+        modelID: String,
+        constraintSQL: (String, StatementArguments)
+    ) throws -> [EmbeddedAsset] {
+        try db.read { database in
             let rows = try Row.fetchAll(
                 database,
                 sql: """
                 SELECT embedding.assetID AS assetID, embedding.vector AS vector
                 FROM embedding
                 JOIN asset ON asset.id = embedding.assetID
-                WHERE embedding.modelID = ? AND \(scopeSQL.0)
+                WHERE embedding.modelID = ? AND \(constraintSQL.0)
                 """,
-                arguments: StatementArguments([modelID]) + scopeSQL.1
+                arguments: StatementArguments([modelID]) + constraintSQL.1
             )
             return rows.compactMap { row in
                 guard let id: String = row["assetID"],
@@ -411,13 +438,18 @@ extension IndexDatabase {
             let inRange = dated[id].map { plan.dateRange?.contains($0) ?? false } ?? false
             let covered = !matches.isEmpty && matches.allSatisfy { $0.any.contains(id) }
             if covered {
-                return evidence(id: id, tokens: matches, inRange: inRange)
+                return evidence(id: id, tokens: matches, inRange: inRange, matchedFilter: plan.hasStructuredFilters)
             }
-            return SearchEvidence(assetID: id, inDateRange: inRange)
+            return SearchEvidence(assetID: id, inDateRange: inRange, matchedFilter: plan.hasStructuredFilters)
         }
     }
 
-    private static func evidence(id: String, tokens: [TokenMatches], inRange: Bool) -> SearchEvidence {
+    private static func evidence(
+        id: String,
+        tokens: [TokenMatches],
+        inRange: Bool,
+        matchedFilter: Bool = false
+    ) -> SearchEvidence {
         let filename = tokens.allSatisfy { $0.filename.contains(id) }
         let place = tokens.allSatisfy { $0.place.contains(id) }
         let dateWords = tokens.allSatisfy { $0.dateWords.contains(id) }
@@ -430,7 +462,8 @@ extension IndexDatabase {
             place: place,
             dateWords: dateWords,
             inDateRange: inRange,
-            combinedFields: !filename && !place && !dateWords && !ocrComplete
+            combinedFields: !filename && !place && !dateWords && !ocrComplete,
+            matchedFilter: matchedFilter
         )
     }
 
@@ -496,27 +529,77 @@ extension IndexDatabase {
         return ids
     }
 
-    private static func creationDates(
+    private static func searchCandidates(
         _ database: Database,
         scopeSQL: (String, StatementArguments)
-    ) throws -> [String: Date] {
+    ) throws -> (ids: Set<String>, dated: [String: Date]) {
         let rows = try Row.fetchAll(
             database,
             sql: "SELECT asset.id AS id, asset.createdAt AS createdAt FROM asset WHERE \(scopeSQL.0)",
             arguments: scopeSQL.1
         )
-        var dates: [String: Date] = [:]
+        var ids = Set<String>()
+        var dated: [String: Date] = [:]
+        ids.reserveCapacity(rows.count)
         for row in rows {
-            if let id: String = row["id"], let stamp: Double = row["createdAt"] {
-                dates[id] = Date(timeIntervalSince1970: stamp)
+            if let id: String = row["id"] {
+                ids.insert(id)
+                if let stamp: Double = row["createdAt"] {
+                    dated[id] = Date(timeIntervalSince1970: stamp)
+                }
             }
         }
-        return dates
+        return (ids, dated)
     }
 
     private static func scopeClause(_ query: LibraryQuery) -> (String, StatementArguments)? {
         guard !query.sourceIDs.isEmpty else { return nil }
         return IndexDatabase.assetFilter(query: query, qualify: true)
+    }
+
+    private static func searchConstraintClause(
+        scope: LibraryQuery,
+        plan: SearchPlan,
+        includeDateRange: Bool
+    ) -> (String, StatementArguments)? {
+        guard !scope.sourceIDs.isEmpty, !plan.matchesNothing else { return nil }
+        if let scopeKind = scope.mediaKind, !plan.mediaKinds.isEmpty, !plan.mediaKinds.contains(scopeKind) {
+            return nil
+        }
+        if let sizeRange = plan.fileSizeRange, sizeRange.isImpossible {
+            return nil
+        }
+        let base = IndexDatabase.assetFilter(query: scope, qualify: true)
+        var sql = base.sql
+        var arguments = base.arguments
+
+        let orderedKinds = plan.orderedMediaKinds
+        if !orderedKinds.isEmpty {
+            let placeholders = Array(repeating: "?", count: orderedKinds.count).joined(separator: ",")
+            sql += " AND asset.mediaKind IN (\(placeholders))"
+            arguments += StatementArguments(orderedKinds.map(\.rawValue))
+        }
+        if let sizeRange = plan.fileSizeRange, !sizeRange.isEmpty {
+            sql += " AND asset.fileSize IS NOT NULL"
+            if let minimum = sizeRange.minimum {
+                let op = minimum.inclusive ? ">=" : ">"
+                sql += " AND asset.fileSize \(op) ?"
+                arguments += StatementArguments([minimum.bytes])
+            }
+            if let maximum = sizeRange.maximum {
+                let op = maximum.inclusive ? "<=" : "<"
+                sql += " AND asset.fileSize \(op) ?"
+                arguments += StatementArguments([maximum.bytes])
+            }
+        }
+        if includeDateRange, let dateRange = plan.dateRange {
+            sql += " AND asset.createdAt IS NOT NULL AND asset.createdAt >= ? AND asset.createdAt < ?"
+            arguments += StatementArguments([
+                dateRange.start.timeIntervalSince1970,
+                dateRange.end.timeIntervalSince1970
+            ])
+        }
+        return (sql, arguments)
     }
 
     private static func textHit(_ row: Row) -> TextHit? {

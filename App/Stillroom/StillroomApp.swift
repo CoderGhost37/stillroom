@@ -5,6 +5,9 @@ struct StillroomApp: App {
     @NSApplicationDelegateAdaptor(StillroomApplicationDelegate.self) private var applicationDelegate
     @State private var model: AppModel
     @State private var screenshotActions: ScreenshotActionsController
+    @State private var macHealth = MacHealthController()
+    @State private var fileWorkspace = FileWorkspaceController()
+    @State private var fileQuickSearch = FileWorkspaceQuickSearchPanelController()
 
     init() {
         let appModel = AppModel()
@@ -43,6 +46,13 @@ struct StillroomApp: App {
                     model.openPDF()
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
+            }
+            CommandGroup(replacing: .saveItem) {
+                Button("Save Search") {
+                    model.saveCurrentSearch(fromKeyboardShortcut: true)
+                }
+                .keyboardShortcut("s", modifiers: [.command])
+                .disabled(!model.canSaveCurrentSearch)
             }
             CommandGroup(after: .appSettings) {
                 Toggle("Screenshot Actions", isOn: $screenshotActions.isEnabled)
@@ -112,6 +122,34 @@ struct StillroomApp: App {
             Divider()
             Toggle("Screenshot Actions", isOn: $screenshotActions.isEnabled)
             Button("Quit Stillroom") { NSApplication.shared.terminate(nil) }
+        }
+
+        Window("Mac Health", id: "mac-health") {
+            MacHealthWindowView(controller: macHealth)
+        }
+        .defaultSize(width: 1080, height: 720)
+        .commands {
+            MacHealthCommands(controller: macHealth)
+        }
+
+        MenuBarExtra(isInserted: $macHealth.menuBarEnabled) {
+            MacHealthMenuBarContent(controller: macHealth)
+        } label: {
+            MacHealthMenuBarLabel(controller: macHealth)
+        }
+        .menuBarExtraStyle(.window)
+
+        Window("Files & Clean Up", id: FileWorkspaceScene.windowID) {
+            FileWorkspaceView(controller: fileWorkspace)
+                .frame(minWidth: 960, minHeight: 620)
+        }
+        .defaultSize(width: 1240, height: 780)
+        .commands {
+            FileWorkspaceCommands(controller: fileWorkspace, quickSearch: fileQuickSearch)
+        }
+
+        MenuBarExtra("Stillroom File Search", systemImage: "doc.text.magnifyingglass", isInserted: $fileWorkspace.menuBarQuickSearchEnabled) {
+            FileWorkspaceMenuBarContent(controller: fileWorkspace, quickSearch: fileQuickSearch)
         }
     }
 }

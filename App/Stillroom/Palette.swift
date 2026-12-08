@@ -209,6 +209,62 @@ enum Format {
         "\(count(value)) \(value == 1 ? singular : plural)"
     }
 
+    static func fileSizeRange(_ range: FileSizeRange) -> String {
+        switch (range.minimum, range.maximum) {
+        case let (minimum?, maximum?):
+            if minimum.inclusive && maximum.inclusive {
+                return "\(bytes(minimum.bytes)) – \(bytes(maximum.bytes))"
+            }
+            let lower = "\(minimum.inclusive ? "≥" : ">") \(bytes(minimum.bytes))"
+            let upper = "\(maximum.inclusive ? "≤" : "<") \(bytes(maximum.bytes))"
+            return "\(lower), \(upper)"
+        case let (minimum?, nil):
+            return minimum.inclusive ? "At least \(bytes(minimum.bytes))" : "Larger than \(bytes(minimum.bytes))"
+        case let (nil, maximum?):
+            return maximum.inclusive ? "At most \(bytes(maximum.bytes))" : "Smaller than \(bytes(maximum.bytes))"
+        case (nil, nil):
+            return ""
+        }
+    }
+
+    static func dateRange(_ range: DateRange, calendar: Calendar = .current) -> String {
+        let startParts = calendar.dateComponents([.year, .month, .day], from: range.start)
+        if let nextYear = calendar.date(byAdding: .year, value: 1, to: range.start),
+           startParts.month == 1, startParts.day == 1, nextYear == range.end {
+            return year(range.start)
+        }
+        if let nextMonth = calendar.date(byAdding: .month, value: 1, to: range.start),
+           startParts.day == 1, nextMonth == range.end {
+            return monthYear(range.start)
+        }
+        if let nextDay = calendar.date(byAdding: .day, value: 1, to: range.start),
+           nextDay == range.end {
+            return longDay(range.start)
+        }
+        let inclusiveEnd = range.end.addingTimeInterval(-1)
+        if calendar.isDate(range.start, inSameDayAs: inclusiveEnd) {
+            return longDay(range.start)
+        }
+        return "\(longDay(range.start)) – \(longDay(inclusiveEnd))"
+    }
+
+    static func searchFilterLabel(_ item: SearchFilterItem) -> (symbol: String, title: String, isConflict: Bool) {
+        switch item {
+        case .mediaKinds(let kinds):
+            let symbol = kinds.count == 1 ? mediaSymbol(kinds[0]) : "square.stack.3d.up"
+            let title = kinds.map(mediaTitle).joined(separator: ", ")
+            return (symbol, title, false)
+        case .fileSize(let range):
+            return ("internaldrive", fileSizeRange(range), false)
+        case .date(let range):
+            return ("calendar", dateRange(range), false)
+        case .text(let words):
+            return ("magnifyingglass", "“\(words.joined(separator: " "))”", false)
+        case .conflict:
+            return ("exclamationmark.triangle", "Conflicting filters", true)
+        }
+    }
+
     private static let countFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal

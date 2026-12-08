@@ -35,6 +35,11 @@
 		B10000000000000000000038 /* ScreenshotEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000038 /* ScreenshotEditor.swift */; };
 		B10000000000000000000039 /* ScreenshotActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000039 /* ScreenshotActions.swift */; };
 		B10000000000000000000040 /* ScrollingCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000040 /* ScrollingCapture.swift */; };
+		C41000000000000000000001 /* MacHealthController.swift in Sources */ = {isa = PBXBuildFile; fileRef = C41000000000000000000011 /* MacHealthController.swift */; };
+		C41000000000000000000002 /* MacHealthView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C41000000000000000000012 /* MacHealthView.swift */; };
+		F10000000000000000000001 /* FileWorkspaceController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000011 /* FileWorkspaceController.swift */; };
+		F10000000000000000000002 /* FileWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000012 /* FileWorkspaceView.swift */; };
+		F10000000000000000000003 /* FileWorkspaceQuickSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000013 /* FileWorkspaceQuickSearch.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -68,6 +73,11 @@
 		A10000000000000000000038 /* ScreenshotEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenshotEditor.swift; sourceTree = "<group>"; };
 		A10000000000000000000039 /* ScreenshotActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenshotActions.swift; sourceTree = "<group>"; };
 		A10000000000000000000040 /* ScrollingCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollingCapture.swift; sourceTree = "<group>"; };
+		C41000000000000000000011 /* MacHealthController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacHealthController.swift; sourceTree = "<group>"; };
+		C41000000000000000000012 /* MacHealthView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacHealthView.swift; sourceTree = "<group>"; };
+		F10000000000000000000011 /* FileWorkspaceController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileWorkspaceController.swift; sourceTree = "<group>"; };
+		F10000000000000000000012 /* FileWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileWorkspaceView.swift; sourceTree = "<group>"; };
+		F10000000000000000000013 /* FileWorkspaceQuickSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileWorkspaceQuickSearch.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -119,6 +129,11 @@
 				A10000000000000000000040 /* ScrollingCapture.swift */,
 				A10000000000000000000038 /* ScreenshotEditor.swift */,
 				A10000000000000000000037 /* ScreenshotCaptureMonitor.swift */,
+				C41000000000000000000011 /* MacHealthController.swift */,
+				C41000000000000000000012 /* MacHealthView.swift */,
+				F10000000000000000000011 /* FileWorkspaceController.swift */,
+				F10000000000000000000012 /* FileWorkspaceView.swift */,
+				F10000000000000000000013 /* FileWorkspaceQuickSearch.swift */,
 				A10000000000000000000013 /* Assets.xcassets */,
 				A10000000000000000000015 /* Info.plist */,
 				A10000000000000000000016 /* Stillroom.entitlements */,
@@ -230,6 +245,11 @@
 				A10000000000000000000054 /* DeviceImportPanel.swift in Sources */,
 				A10000000000000000000055 /* CaptureToolLocator.swift in Sources */,
 				A10000000000000000000056 /* ScreenshotSession.swift in Sources */,
+				C41000000000000000000001 /* MacHealthController.swift in Sources */,
+				C41000000000000000000002 /* MacHealthView.swift in Sources */,
+				F10000000000000000000001 /* FileWorkspaceController.swift in Sources */,
+				F10000000000000000000002 /* FileWorkspaceView.swift in Sources */,
+				F10000000000000000000003 /* FileWorkspaceQuickSearch.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

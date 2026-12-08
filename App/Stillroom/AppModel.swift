@@ -97,6 +97,10 @@ final class AppModel {
     var presentedTool: WorkspaceTool?
     var searchText = ""
     private(set) var searchPlan = SearchPlan.inactive
+    private(set) var savedSearches: [SavedSearch] = []
+    var selectedSavedSearchID: String?
+    var isLibraryWindowKey = true
+    private var suppressSearchChangeCount = 0
     var hoveredTextHitID: Int64?
     private(set) var findToken = 0
     /// Bumped when the search suggestion panel should close.
@@ -110,8 +114,88 @@ final class AppModel {
     let convertSession = ConvertSession()
     let pdfSession = PDFSession()
 
+    var activeSavedSearch: SavedSearch? {
+        guard let selectedSavedSearchID else { return nil }
+        return savedSearches.first { $0.id == selectedSavedSearchID }
+    }
+
+    var liveSearchPlan: SearchPlan {
+        SearchPlan.parse(combinedSearchText)
+    }
+
+    var matchingSavedSearch: SavedSearch? {
+        let query = combinedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+        let scope = currentSaveScope()
+        return savedSearches.first { saved in
+            saved.matchesDefinition(
+                query: query,
+                sourceID: scope.sourceID,
+                mediaKind: scope.mediaKind,
+                favoritesOnly: scope.favoritesOnly
+            )
+        }
+    }
+
+    var canSaveCurrentSearch: Bool {
+        SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: isLibraryWindowKey,
+            isHiddenContext: hiddenLockPresented || browse == .hidden,
+            hasPresentedSheet: presentedTool != nil,
+            isPlayingMemory: playingStory != nil,
+            isViewerOpen: viewerAssetID != nil,
+            plan: liveSearchPlan
+        )
+    }
+
+    var canSaveSearchFromHeader: Bool {
+        SearchCommandPolicy.canSaveSearch(
+            isLibraryWindowKey: true,
+            isHiddenContext: hiddenLockPresented || browse == .hidden,
+            hasPresentedSheet: presentedTool != nil,
+            isPlayingMemory: playingStory != nil,
+            isViewerOpen: viewerAssetID != nil,
+            plan: liveSearchPlan
+        )
+    }
+
+    var searchScopeChip: (symbol: String, title: String)? {
+        if let saved = activeSavedSearch {
+            if saved.favoritesOnly {
+                return ("heart", "Favorites")
+            }
+            if let sourceID = saved.sourceID {
+                let name = sources.first(where: { $0.id == sourceID })?.displayName ?? "Removed source"
+                return ("folder", name)
+            }
+            if let kind = saved.mediaKind, !searchPlan.mediaKinds.contains(kind) {
+                return (Format.mediaSymbol(kind), Format.mediaTitle(kind))
+            }
+            return nil
+        }
+        if browse == .favorites {
+            return ("heart", "Favorites")
+        }
+        if browse == .recents {
+            return ("clock", "Recents")
+        }
+        if browse == .hidden {
+            return ("lock.open", "Hidden")
+        }
+        if browse == .library {
+            if let sourceID = selectedSourceID, let source = sources.first(where: { $0.id == sourceID }) {
+                return (Format.sourceSymbol(source.kind), source.displayName)
+            }
+            if let kind = selectedKind, !searchPlan.mediaKinds.contains(kind) {
+                return (Format.mediaSymbol(kind), Format.mediaTitle(kind))
+            }
+        }
+        return nil
+    }
+
     var filterTitle: String {
         if hiddenLockPresented { return "Hidden" }
+        if let saved = activeSavedSearch { return saved.title }
         if isSearching { return "Search" }
         switch browse {
         case .places:
@@ -217,6 +301,7 @@ final class AppModel {
 
     var sidebarSelection: SidebarSelection {
         if hiddenLockPresented { return .hidden }
+        if let selectedSavedSearchID { return .savedSearch(selectedSavedSearchID) }
         switch browse {
         case .favorites: return .favorites
         case .recents: return .recents
@@ -288,7 +373,7 @@ final class AppModel {
     var queryToken: String {
         let blocks = gridBlocks?.map(\.id).joined(separator: ",") ?? ""
         let tokens = searchTokens.map(\.id).joined(separator: ",")
-        return "\(browse.rawValue)|\(selectedSourceID ?? "*")|\(selectedKind?.rawValue ?? "*")|\(combinedSearchText)|\(tokens)|\(selectedSubjectID ?? "")|\(selectedStoryID ?? "")|\(selectedDuplicateID ?? "")|\(placeMemberIDs?.count ?? -1)|\(blocks)"
+        return "\(browse.rawValue)|\(selectedSourceID ?? "*")|\(selectedKind?.rawValue ?? "*")|\(selectedSavedSearchID ?? "")|\(combinedSearchText)|\(tokens)|\(selectedSubjectID ?? "")|\(selectedStoryID ?? "")|\(selectedDuplicateID ?? "")|\(placeMemberIDs?.count ?? -1)|\(blocks)"
     }
 
     var isSearching: Bool { searchPlan.isActive }
@@ -331,6 +416,7 @@ final class AppModel {
         startLimitTimer()
         do {
             try prepareSources()
+            savedSearches = try database?.savedSearches() ?? []
         } catch {
             status = error.localizedDescription
         }
@@ -372,6 +458,16 @@ final class AppModel {
     }
 
     func searchChanged() {
+        if suppressSearchChangeCount > 0 {
+            suppressSearchChangeCount -= 1
+            return
+        }
+        if let saved = activeSavedSearch {
+            let current = combinedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if current != saved.query {
+                selectedSavedSearchID = nil
+            }
+        }
         searchDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in
@@ -531,6 +627,14 @@ final class AppModel {
         } else {
             status = "Back in the library. The file was not changed."
         }
+        NotificationCenter.default.post(
+            name: .stillroomHiddenMediaDidChange,
+            object: nil,
+            userInfo: [
+                "hidden": hidden,
+                "paths": targets.compactMap(\.filePath)
+            ]
+        )
         refreshMemories()
     }
 
@@ -1163,7 +1267,7 @@ final class AppModel {
                 if plan.matchesNothing {
                     assets = []
                 } else {
-                    let vector = service?.queryVector(for: plan.raw)
+                    let vector = plan.semanticQuery.flatMap { service?.queryVector(for: $0) }
                     let ranked = (try? database.searchLibrary(plan: plan, scope: query, queryVector: vector)) ?? []
                     assets = ranked.map(\.asset)
                 }
@@ -1266,6 +1370,9 @@ final class AppModel {
             return LibraryQuery(sourceIDs: sources.map(\.id), mediaKind: nil, visibility: .hidden)
         }
         let enabled = sources.filter(\.enabled).map(\.id)
+        if let saved = activeSavedSearch {
+            return saved.libraryQuery(enabledSourceIDs: enabled)
+        }
         switch browse {
         case .favorites:
             return LibraryQuery(sourceIDs: enabled, favoritesOnly: true)
@@ -1351,6 +1458,12 @@ final class AppModel {
     }
 
     func applySidebar(_ selection: SidebarSelection) {
+        if case .savedSearch(let id) = selection {
+            if let saved = savedSearches.first(where: { $0.id == id }) {
+                selectSavedSearch(saved)
+            }
+            return
+        }
         closeViewer()
         clearSearch()
         replaceSelection([], focused: nil)
@@ -1361,6 +1474,8 @@ final class AppModel {
             selectFavorites()
         case .recents:
             selectRecents()
+        case .savedSearch:
+            break
         case .kind(let kind):
             browse = .library
             clearPins()
@@ -1387,11 +1502,147 @@ final class AppModel {
     }
 
     func clearSearch() {
+        selectedSavedSearchID = nil
         searchText = ""
         searchTokens = []
         resultScope = .all
         resultOrder = .relevance
         suggestionEpoch += 1
+    }
+
+    func saveCurrentSearch(fromKeyboardShortcut: Bool = false) {
+        if fromKeyboardShortcut {
+            guard canSaveCurrentSearch else { return }
+            if NSApp.keyWindow?.delegate is ScreenshotEditorWindowController { return }
+        } else {
+            guard canSaveSearchFromHeader else { return }
+        }
+        searchDebounce?.cancel()
+        let raw = combinedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let plan = SearchPlan.parse(raw)
+        guard let database, plan.isActive, !plan.matchesNothing else { return }
+
+        let scope = currentSaveScope()
+        let now = Date()
+        if var existing = savedSearches.first(where: {
+            $0.matchesDefinition(
+                query: raw,
+                sourceID: scope.sourceID,
+                mediaKind: scope.mediaKind,
+                favoritesOnly: scope.favoritesOnly
+            )
+        }) {
+            existing.updatedAt = now
+            do {
+                try database.saveSavedSearch(existing)
+                savedSearches = try database.savedSearches()
+                selectedSavedSearchID = existing.id
+                status = "Search is already saved in the sidebar."
+                if searchPlan != plan {
+                    reload()
+                }
+            } catch {
+                status = error.localizedDescription
+            }
+            return
+        }
+
+        let saved = SavedSearch(
+            title: raw,
+            query: raw,
+            sourceID: scope.sourceID,
+            mediaKind: scope.mediaKind,
+            favoritesOnly: scope.favoritesOnly,
+            createdAt: now,
+            updatedAt: now
+        )
+        do {
+            try database.saveSavedSearch(saved)
+            savedSearches = try database.savedSearches()
+            selectedSavedSearchID = saved.id
+            status = "Saved search “\(saved.title)”."
+            reload()
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func selectSavedSearch(_ saved: SavedSearch) {
+        closeViewer()
+        replaceSelection([], focused: nil)
+        clearPins()
+        searchDebounce?.cancel()
+        selectedSavedSearchID = saved.id
+        if saved.favoritesOnly {
+            browse = .favorites
+            selectedSourceID = nil
+            selectedKind = nil
+        } else {
+            browse = .library
+            selectedSourceID = saved.sourceID
+            selectedKind = saved.mediaKind
+        }
+        suppressSearchChangeCount = (searchText != saved.query ? 1 : 0) + (!searchTokens.isEmpty ? 1 : 0)
+        searchTokens = []
+        searchText = saved.query
+        resultScope = .all
+        resultOrder = .relevance
+        suggestionEpoch += 1
+        reload()
+    }
+
+    func renameSavedSearch(_ saved: SavedSearch) {
+        guard let database else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename saved search"
+        alert.informativeText = "The query stays the same and still re-runs on this Mac."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = saved.title
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var updated = saved
+        updated.title = trimmed
+        updated.updatedAt = Date()
+        do {
+            try database.saveSavedSearch(updated)
+            savedSearches = try database.savedSearches()
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func deleteSavedSearch(_ saved: SavedSearch) {
+        guard let database else { return }
+        do {
+            try database.deleteSavedSearch(id: saved.id)
+            savedSearches = try database.savedSearches()
+        } catch {
+            status = error.localizedDescription
+            return
+        }
+        if selectedSavedSearchID == saved.id {
+            selectedSavedSearchID = nil
+            reload()
+        }
+        status = "Removed saved search “\(saved.title)”."
+    }
+
+    private func currentSaveScope() -> (sourceID: String?, mediaKind: MediaKind?, favoritesOnly: Bool) {
+        if let saved = activeSavedSearch {
+            return (saved.sourceID, saved.mediaKind, saved.favoritesOnly)
+        }
+        switch browse {
+        case .favorites:
+            return (nil, nil, true)
+        case .library:
+            return (selectedSourceID, selectedKind, false)
+        case .recents, .places, .people, .highlights, .duplicates, .hidden:
+            return (nil, nil, false)
+        }
     }
 
     var orderedSearchResults: [Asset] {
@@ -1795,6 +2046,7 @@ enum SidebarSelection: Hashable {
     case all
     case favorites
     case recents
+    case savedSearch(String)
     case kind(MediaKind)
     case map
     case people

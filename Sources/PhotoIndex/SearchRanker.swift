@@ -11,6 +11,8 @@ public struct SearchEvidence: Equatable, Sendable {
     public var inDateRange: Bool
     /// The words were found, split across fields, and no single field has all of them.
     public var combinedFields: Bool
+    /// The asset satisfied structured media-kind or file-size filters.
+    public var matchedFilter: Bool
 
     public init(
         assetID: String,
@@ -19,7 +21,8 @@ public struct SearchEvidence: Equatable, Sendable {
         place: Bool = false,
         dateWords: Bool = false,
         inDateRange: Bool = false,
-        combinedFields: Bool = false
+        combinedFields: Bool = false,
+        matchedFilter: Bool = false
     ) {
         self.assetID = assetID
         self.ocr = ocr
@@ -28,6 +31,7 @@ public struct SearchEvidence: Equatable, Sendable {
         self.dateWords = dateWords
         self.inDateRange = inDateRange
         self.combinedFields = combinedFields
+        self.matchedFilter = matchedFilter
     }
 }
 
@@ -90,6 +94,7 @@ public enum SearchRanker {
         if evidence.place { signals.append(0.80) }
         if evidence.dateWords || evidence.inDateRange { signals.append(0.70) }
         if signals.isEmpty, evidence.combinedFields { signals.append(0.64) }
+        if signals.isEmpty, evidence.matchedFilter { signals.append(0.60) }
         guard let best = signals.max() else { return 0 }
         return min(1, best + 0.04 * Double(signals.count - 1))
     }
@@ -112,9 +117,11 @@ public enum SearchRanker {
         semanticScores: [String: Double],
         textWeight: Double = defaultTextWeight,
         semanticWeight: Double = defaultSemanticWeight,
-        limit: Int
+        limit: Int,
+        offset: Int = 0,
+        createdDates: [String: Date] = [:]
     ) -> [RankedScore] {
-        guard limit > 0 else { return [] }
+        guard limit > 0, offset >= 0 else { return [] }
         let ids = Set(textScores.keys).union(semanticScores.keys)
         var ranked: [RankedScore] = []
         ranked.reserveCapacity(ids.count)
@@ -127,9 +134,24 @@ public enum SearchRanker {
         }
         ranked.sort { lhs, rhs in
             if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if !createdDates.isEmpty {
+                let leftDate = createdDates[lhs.assetID]
+                let rightDate = createdDates[rhs.assetID]
+                switch (leftDate, rightDate) {
+                case let (left?, right?) where left != right:
+                    return left > right
+                case (nil, .some):
+                    return false
+                case (.some, nil):
+                    return true
+                default:
+                    break
+                }
+            }
             return lhs.assetID < rhs.assetID
         }
-        if ranked.count <= limit { return ranked }
-        return Array(ranked.prefix(limit))
+        guard offset < ranked.count else { return [] }
+        let end = min(offset + limit, ranked.count)
+        return Array(ranked[offset..<end])
     }
 }

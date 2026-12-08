@@ -43,11 +43,7 @@ struct GridView: View {
         } else if model.browse == .places, !model.isSearching {
             placesPage
         } else if model.isSearching {
-            if model.matchedCount == 0 {
-                ContentUnavailableView.search(text: model.combinedSearchText)
-            } else {
-                searchResults
-            }
+            searchResults
         } else if model.matchedCount == 0 {
             emptyState
         } else {
@@ -207,6 +203,9 @@ struct GridView: View {
 
     private func resultCaption(_ asset: Asset) -> String {
         var parts: [String] = []
+        if model.searchPlan.fileSizeRange != nil, let size = asset.fileSize {
+            parts.append(Format.bytes(size))
+        }
         if let place = TimelineGrouping.displayPlace(for: asset) {
             parts.append(place)
         }
@@ -218,12 +217,46 @@ struct GridView: View {
 
     private var searchResults: some View {
         let assets = model.orderedSearchResults
+        let saved = model.activeSavedSearch ?? model.matchingSavedSearch
+        let headerTitle = model.activeSavedSearch?.title ?? model.combinedSearchText
         return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(model.combinedSearchText)
-                    .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(Palette.inkColor)
-                    .lineLimit(2)
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(headerTitle)
+                        .font(.system(size: 26, weight: .semibold))
+                        .foregroundStyle(Palette.inkColor)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    if let saved {
+                        Menu {
+                            Button("Rename…") {
+                                model.renameSavedSearch(saved)
+                            }
+                            Button("Remove Saved Search", role: .destructive) {
+                                model.deleteSavedSearch(saved)
+                            }
+                        } label: {
+                            Label("Saved", systemImage: "bookmark.fill")
+                                .font(StillroomFont.controlMedium)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Manage saved search")
+                    } else if model.canSaveSearchFromHeader {
+                        Button {
+                            model.saveCurrentSearch()
+                        } label: {
+                            Label("Save Search", systemImage: "bookmark")
+                                .font(StillroomFont.control)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Save this search to the sidebar (⌘S)")
+                    }
+                }
+                if !model.searchPlan.interpretedFilters.isEmpty || model.searchScopeChip != nil {
+                    InterpretedFilterStrip(plan: model.searchPlan, scopeChip: model.searchScopeChip)
+                }
                 Text(Format.countPhrase(assets.count, singular: "result", plural: "results"))
                     .font(StillroomFont.metadata)
                     .foregroundStyle(Palette.secondaryColor)
@@ -249,7 +282,19 @@ struct GridView: View {
             .padding(.top, 8)
             .padding(.bottom, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            if assets.isEmpty {
+            if model.matchedCount == 0 {
+                if model.searchPlan.matchesNothing {
+                    ContentUnavailableView {
+                        Label("Conflicting search filters", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text("These date or file-size filters contradict each other and cannot match any items.")
+                    } actions: {
+                        Button("Clear Search") { model.clearSearch() }
+                    }
+                } else {
+                    ContentUnavailableView.search(text: model.combinedSearchText)
+                }
+            } else if assets.isEmpty {
                 ContentUnavailableView {
                     Label("No results in this media type", systemImage: "magnifyingglass")
                 } description: {

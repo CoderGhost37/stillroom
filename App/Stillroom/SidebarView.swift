@@ -4,6 +4,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @Bindable var model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(spacing: 0) {
@@ -12,6 +13,26 @@ struct SidebarView: View {
                     row("All Photos", systemImage: "photo.on.rectangle", tag: .all)
                     row("Favorites", systemImage: "heart", tag: .favorites)
                     row("Recents", systemImage: "clock", tag: .recents)
+                }
+
+                if !model.savedSearches.isEmpty {
+                    Section("Saved Searches") {
+                        ForEach(model.savedSearches) { saved in
+                            row(
+                                saved.title,
+                                systemImage: "magnifyingglass",
+                                tag: .savedSearch(saved.id)
+                            )
+                            .contextMenu {
+                                Button("Rename…") {
+                                    model.renameSavedSearch(saved)
+                                }
+                                Button("Remove Saved Search", role: .destructive) {
+                                    model.deleteSavedSearch(saved)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Section("Media Types") {
@@ -46,6 +67,15 @@ struct SidebarView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Make a PDF from the selection, or drop files in the panel")
+                    Button {
+                        openWindow(id: FileWorkspaceScene.windowID)
+                    } label: {
+                        Label("Files & Clean Up", systemImage: "folder.badge.gearshape")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Browse Mac files by kind, search, and review opt-in Clean Up")
                     row("Hidden", systemImage: model.hiddenUnlocked ? "lock.open" : "lock", tag: .hidden)
                 }
 

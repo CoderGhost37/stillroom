@@ -1,0 +1,1004 @@
+import AppKit
+import AVFoundation
+import Foundation
+import PDFKit
+import PhotoIndex
+import QuickLookThumbnailing
+#if canImport(QuickLookUI)
+import QuickLookUI
+#endif
+import SwiftUI
+import Vision
+
+extension Notification.Name {
+    static let stillroomHiddenMediaDidChange = Notification.Name("Stillroom.hiddenMediaDidChange")
+}
+
+enum FileWorkspaceScene {
+    static let windowID = "stillroom.file-workspace"
+}
+
+enum FileWorkspaceSection: Hashable {
+    case home
+    case allFiles
+    case kind(DiskFileKind)
+    case downloadsByHost
+    case downloadHost(String)
+    case pinnedFolder(String)
+    case savedQuery(String)
+    case cleanup(CleanupCategory)
+    case receipts
+}
+
+struct ExpiredHoldingConfirmationDraft: Identifiable {
+    let id = UUID()
+    var itemsByReceiptID: [String: [CleanupReceiptItem]]
+
+    var allItems: [CleanupReceiptItem] {
+        itemsByReceiptID.values.flatMap { $0 }
+    }
+
+    var totalBytes: Int64 {
+        allItems.reduce(0) { $0 + $1.byteSize }
+    }
+}
+
+struct CleanupConfirmationDraft: Identifiable {
+    let id = UUID()
+    var category: CleanupCategory
+    var title: String
+    var requestedItems: [CleanupItem]
+    var validations: [CleanupValidationResult]
+    var duplicateKeepersByCohortID: [String: CleanupItem]
+
+    var allowedItems: [CleanupItem] {
+        validations.filter(\.isAllowed).map(\.item)
+    }
+
+    var blockedValidations: [CleanupValidationResult] {
+        validations.filter { !$0.isAllowed }
+    }
+
+    var trashItems: [CleanupItem] {
+        allowedItems.filter { $0.disposition == .trash }
+    }
+
+    var holdingItems: [CleanupItem] {
+        allowedItems.filter { $0.disposition == .hold30Days }
+    }
+
+    var totalAllowedBytes: Int64 {
+        allowedItems.reduce(0) { $0 + $1.byteSize }
+    }
+}
+
+@MainActor
+@Observable
+final class FileWorkspaceAudioPlayer: NSObject, AVAudioPlayerDelegate {
+    private(set) var playingPath: String?
+    private(set) var playingTitle: String = ""
+    private(set) var isPlaying = false
+    private(set) var currentTime: TimeInterval = 0
+    private(set) var duration: TimeInterval = 0
+
+    private var player: AVAudioPlayer?
+    private var timer: Timer?
+
+    func togglePlay(entry: DiskFileEntry) {
+        if playingPath == entry.path, let player {
+            if player.isPlaying {
+                player.pause()
+                isPlaying = false
+                stopTimer()
+            } else {
+                player.play()
+                isPlaying = true
+                startTimer()
+            }
+            return
+        }
+        play(entry: entry)
+    }
+
+    func play(entry: DiskFileEntry) {
+        stop()
+        let url = URL(fileURLWithPath: entry.path)
+        guard let nextPlayer = try? AVAudioPlayer(contentsOf: url) else { return }
+        nextPlayer.delegate = self
+        nextPlayer.prepareToPlay()
+        guard nextPlayer.play() else { return }
+        player = nextPlayer
+        playingPath = entry.path
+        playingTitle = entry.name
+        duration = nextPlayer.duration
+        currentTime = 0
+        isPlaying = true
+        startTimer()
+    }
+
+    func seek(to time: TimeInterval) {
+        guard let player else { return }
+        let clamped = min(max(0, time), max(0, player.duration))
+        player.currentTime = clamped
+        currentTime = clamped
+    }
+
+    func stop() {
+        stopTimer()
+        player?.stop()
+        player = nil
+        playingPath = nil
+        playingTitle = ""
+        isPlaying = false
+        currentTime = 0
+        duration = 0
+    }
+
+    private func startTimer() {
+        stopTimer()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let player = self.player else { return }
+                self.currentTime = player.currentTime
+                self.isPlaying = player.isPlaying
+            }
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            self?.isPlaying = false
+            self?.currentTime = 0
+            self?.stopTimer()
+        }
+    }
+}
+
+enum FileWorkspacePreviewLoader {
+    static func loadPreview(for entry: DiskFileEntry, maxPixelSize: CGFloat = 520) async -> NSImage? {
+        let url = URL(fileURLWithPath: entry.path, isDirectory: entry.isPackage || entry.isAppBundle)
+        switch entry.kind {
+        case .apps:
+            return await MainActor.run { NSWorkspace.shared.icon(forFile: entry.path) }
+        case .documents where entry.fileExtension.lowercased() == "pdf":
+            if let pageImage = renderPDFFirstPage(url: url, maxDimension: maxPixelSize) {
+                return pageImage
+            }
+        case .videos:
+            if let frame = await renderVideoFrame(url: url, maxDimension: maxPixelSize) {
+                return frame
+            }
+        case .images:
+            if let thumb = await quickLookThumbnail(url: url, maxDimension: maxPixelSize) {
+                return thumb
+            }
+            if let image = NSImage(contentsOf: url) {
+                return image
+            }
+        default:
+            if let thumb = await quickLookThumbnail(url: url, maxDimension: maxPixelSize) {
+                return thumb
+            }
+        }
+        return await MainActor.run { NSWorkspace.shared.icon(forFile: entry.path) }
+    }
+
+    static func extractText(from entry: DiskFileEntry) async -> String? {
+        let url = URL(fileURLWithPath: entry.path)
+        if entry.fileExtension.lowercased() == "pdf" {
+            if let doc = PDFDocument(url: url), let text = doc.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
+            return nil
+        }
+        if entry.kind == .images {
+            guard let cgImage = loadCGImage(url: url) else { return nil }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            do {
+                try handler.perform([request])
+                let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                return joined.isEmpty ? nil : joined
+            } catch {
+                return nil
+            }
+        }
+        if entry.kind == .documents,
+           ["txt", "md", "markdown", "json", "csv", "tsv", "yaml", "yml", "xml"].contains(entry.fileExtension.lowercased()),
+           entry.byteSize <= 2_000_000,
+           let content = try? String(contentsOf: url, encoding: .utf8) {
+            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
+    }
+
+    private static func renderPDFFirstPage(url: URL, maxDimension: CGFloat) -> NSImage? {
+        guard let doc = PDFDocument(url: url), let page = doc.page(at: 0) else { return nil }
+        return page.thumbnail(of: NSSize(width: maxDimension, height: maxDimension), for: .cropBox)
+    }
+
+    private static func renderVideoFrame(url: URL, maxDimension: CGFloat) async -> NSImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxDimension, height: maxDimension)
+        let time = CMTime(seconds: 0.5, preferredTimescale: 600)
+        return await withCheckedContinuation { continuation in
+            generator.generateCGImageAsynchronously(for: time) { cgImage, _, _ in
+                if let cgImage {
+                    continuation.resume(returning: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func quickLookThumbnail(url: URL, maxDimension: CGFloat) async -> NSImage? {
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: maxDimension, height: maxDimension),
+            scale: 2,
+            representationTypes: .thumbnail
+        )
+        return await withCheckedContinuation { continuation in
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
+                continuation.resume(returning: rep?.nsImage)
+            }
+        }
+    }
+
+    private static func loadCGImage(url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+}
+
+@MainActor
+@Observable
+final class FileWorkspaceController {
+    let homeDirectory: URL
+    private let stateStore: FileWorkspaceStateStore
+    private let executor: CleanupExecutor
+
+    var selectedSection: FileWorkspaceSection = .home
+    var scopes: [FileScope] = []
+    var includeStorageAndJunk = true
+    var catalog: DiskCatalogSnapshot = .empty
+    var cleanupReport: CleanupAnalysisReport = .empty
+    var receipts: [CleanupReceipt] = []
+    var savedQueries: [FileWorkspaceSavedQuery] = []
+    var pinnedFolders: [PinnedFolder] = []
+
+    var searchText = "" {
+        didSet {
+            parsedQuery = FileWorkspaceSearch.parse(searchText)
+        }
+    }
+    private(set) var parsedQuery = FileWorkspaceQuery()
+    var sort: FileWorkspaceSort = .largestFirst
+    var selectedEntryID: String?
+    var inspectorVisible = true
+    var menuBarQuickSearchEnabled: Bool = UserDefaults.standard.object(forKey: "Stillroom.fileWorkspace.menuBarQuickSearch") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(menuBarQuickSearchEnabled, forKey: "Stillroom.fileWorkspace.menuBarQuickSearch")
+        }
+    }
+
+    /// Explicit opt-in selection per cleanup workflow. Always starts empty.
+    var selectedCleanupItemIDs: Set<String> = []
+    var selectedUninstallPlanID: String?
+    var pendingConfirmation: CleanupConfirmationDraft?
+    var pendingExpiredHoldingConfirmation: ExpiredHoldingConfirmationDraft?
+
+    private(set) var isScanning = false
+    private(set) var scanProgressText = ""
+    var statusMessage: String?
+    private(set) var lastUndoableReceiptID: String?
+
+    let quickLook = QuickLookBridge()
+    let audioPlayer = FileWorkspaceAudioPlayer()
+
+    private var scanTask: Task<Void, Never>?
+    private var didBootstrap = false
+    nonisolated(unsafe) private var hiddenObserver: NSObjectProtocol?
+
+    init(homeDirectory: URL = StillroomPreferences.home) {
+        self.homeDirectory = homeDirectory
+        self.stateStore = FileWorkspaceStateStore.defaultStore(homeDirectory: homeDirectory)
+        self.executor = CleanupExecutor.production(homeDirectory: homeDirectory)
+        loadPersistedState()
+        loadReceipts()
+        hiddenObserver = NotificationCenter.default.addObserver(
+            forName: .stillroomHiddenMediaDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let isHidden = (notification.userInfo?["hidden"] as? Bool) ?? true
+            let paths = (notification.userInfo?["paths"] as? [String]) ?? []
+            Task { @MainActor [weak self] in
+                self?.handleHiddenMediaDidChange(hidden: isHidden, affectedPaths: paths)
+            }
+        }
+    }
+
+    deinit {
+        if let hiddenObserver {
+            NotificationCenter.default.removeObserver(hiddenObserver)
+        }
+    }
+
+    func handleHiddenMediaDidChange(hidden: Bool, affectedPaths: [String]) {
+        if hidden {
+            let normalizedSet = Set(affectedPaths.flatMap { path -> [String] in
+                let normalized = FileWorkspacePaths.normalize(path)
+                let canonical = FileWorkspacePaths.canonicalPath(path)
+                return canonical.isEmpty ? [normalized] : [normalized, canonical]
+            })
+            let clearAllConservatively = normalizedSet.isEmpty
+
+            if clearAllConservatively {
+                catalog = .empty
+                cleanupReport = .empty
+                selectedEntryID = nil
+                selectedCleanupItemIDs = []
+                pendingConfirmation = nil
+                audioPlayer.stop()
+                dismissQuickLookIfVisible()
+            } else {
+                catalog.entries.removeAll { entry in
+                    FileWorkspaceProtection.containsHiddenMedia(path: entry.path, hiddenPaths: normalizedSet)
+                }
+                cleanupReport.duplicateCohorts.removeAll { cohort in
+                    cohort.allItems.contains { item in
+                        FileWorkspaceProtection.containsHiddenMedia(path: item.path, hiddenPaths: normalizedSet)
+                    }
+                }
+                for (category, items) in cleanupReport.itemsByCategory {
+                    cleanupReport.itemsByCategory[category] = items.filter { item in
+                        !FileWorkspaceProtection.containsHiddenMedia(path: item.path, hiddenPaths: normalizedSet)
+                    }
+                }
+                cleanupReport.uninstallPlans = cleanupReport.uninstallPlans.compactMap { plan in
+                    if FileWorkspaceProtection.containsHiddenMedia(path: plan.appItem.path, hiddenPaths: normalizedSet) {
+                        return nil
+                    }
+                    var updated = plan
+                    updated.associatedItems.removeAll { item in
+                        FileWorkspaceProtection.containsHiddenMedia(path: item.path, hiddenPaths: normalizedSet)
+                    }
+                    return updated
+                }
+
+                if let selectedID = selectedEntryID,
+                   FileWorkspaceProtection.containsHiddenMedia(path: selectedID, hiddenPaths: normalizedSet) {
+                    selectedEntryID = nil
+                    dismissQuickLookIfVisible()
+                }
+                if let playing = audioPlayer.playingPath,
+                   FileWorkspaceProtection.containsHiddenMedia(path: playing, hiddenPaths: normalizedSet) {
+                    audioPlayer.stop()
+                }
+
+                // Clear any pending cleanup selection or open confirmation referencing a hidden path or ancestor.
+                let validItemIDs = Set(
+                    cleanupReport.duplicateCohorts.flatMap(\.duplicates).map(\.id)
+                        + cleanupReport.itemsByCategory.values.flatMap { $0.map(\.id) }
+                        + cleanupReport.uninstallPlans.flatMap { $0.allItems.map(\.id) }
+                )
+                selectedCleanupItemIDs.formIntersection(validItemIDs)
+                if let draft = pendingConfirmation,
+                   draft.requestedItems.contains(where: { FileWorkspaceProtection.containsHiddenMedia(path: $0.path, hiddenPaths: normalizedSet) }) {
+                    pendingConfirmation = nil
+                    statusMessage = "Pending cleanup was cancelled because a selected item was moved to Hidden."
+                }
+            }
+        }
+        if didBootstrap {
+            rescan()
+        }
+    }
+
+    private func dismissQuickLookIfVisible() {
+        #if canImport(QuickLookUI)
+        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
+            panel.orderOut(nil)
+        }
+        #endif
+    }
+
+    func startIfNeeded() {
+        guard !didBootstrap else { return }
+        didBootstrap = true
+        rescan()
+    }
+
+    func rescan() {
+        scanTask?.cancel()
+        isScanning = true
+        scanProgressText = "Preparing scan…"
+        let currentScopes = scopes
+        let includeJunk = includeStorageAndJunk
+        let home = homeDirectory
+
+        scanTask = Task { [weak self] in
+            guard let self else { return }
+            let hiddenState = self.loadHiddenMediaState()
+            let hiddenPaths: Set<String>
+            switch hiddenState {
+            case .absent:
+                hiddenPaths = []
+            case .loaded(let paths):
+                hiddenPaths = paths
+            case .unreadable(let reason):
+                // Fail closed when an existing Stillroom index cannot be opened or read.
+                self.catalog = .empty
+                self.cleanupReport = .empty
+                self.selectedEntryID = nil
+                self.selectedCleanupItemIDs = []
+                self.pendingConfirmation = nil
+                self.audioPlayer.stop()
+                self.dismissQuickLookIfVisible()
+                self.isScanning = false
+                self.scanProgressText = ""
+                self.statusMessage = "Files & Clean Up paused: Stillroom's Hidden album index could not be read (\(reason))."
+                return
+            }
+            let runningApps = self.captureRunningApps()
+            do {
+                let snapshot = try await Task.detached(priority: .utility) {
+                    try await DiskCatalogScanner.scan(
+                        scopes: currentScopes,
+                        options: DiskCatalogOptions(hiddenFilePaths: hiddenPaths)
+                    ) { progress in
+                        Task { @MainActor [weak self] in
+                            self?.scanProgressText = "Scanning \(progress.currentScope) (\(progress.scannedFiles) files)…"
+                        }
+                    }
+                }.value
+                try Task.checkCancellation()
+
+                self.scanProgressText = "Analyzing Clean Up categories…"
+                let appDirs = currentScopes
+                    .filter { $0.isEnabled && ($0.kind == .applications || $0.kind == .userApplications) }
+                    .map { URL(fileURLWithPath: $0.rootPath, isDirectory: true) }
+                let environment = CleanupEnvironment(
+                    homeDirectory: home,
+                    applicationsDirectories: appDirs.isEmpty ? nil : appDirs,
+                    hiddenFilePaths: hiddenPaths,
+                    runningApps: runningApps,
+                    thresholds: .standard,
+                    includeStorageAndJunk: includeJunk
+                )
+                let report = try await Task.detached(priority: .utility) {
+                    try await CleanupAnalyzer.analyze(snapshot: snapshot, environment: environment)
+                }.value
+                try Task.checkCancellation()
+
+                self.catalog = snapshot
+                self.cleanupReport = report
+                self.selectedCleanupItemIDs = []
+                self.isScanning = false
+                self.scanProgressText = ""
+                if self.selectedUninstallPlanID == nil {
+                    self.selectedUninstallPlanID = report.uninstallPlans.first?.id
+                }
+            } catch is CancellationError {
+                self.isScanning = false
+                self.scanProgressText = ""
+            } catch {
+                self.isScanning = false
+                self.scanProgressText = ""
+                self.statusMessage = "Scan stopped: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Filtered File Views
+
+    var displayedEntries: [DiskFileEntry] {
+        var base: [DiskFileEntry]
+        switch selectedSection {
+        case .home, .allFiles:
+            base = catalog.entries
+        case .kind(let kind):
+            base = catalog.entries.filter { $0.kind == kind }
+        case .downloadsByHost:
+            base = catalog.entries.filter { $0.scopeKind == .downloads || $0.whereFromHost != nil }
+        case .downloadHost(let hostKey):
+            base = catalog.entries.filter {
+                let isDownload = $0.scopeKind == .downloads || $0.whereFromHost != nil
+                guard isDownload else { return false }
+                if hostKey == "__direct__" { return $0.whereFromHost == nil }
+                return $0.whereFromHost == hostKey
+            }
+        case .pinnedFolder(let folderPath):
+            base = catalog.entries.filter { FileWorkspacePaths.isPath($0.path, inside: folderPath) }
+        case .savedQuery(let id):
+            if let saved = savedQueries.first(where: { $0.id == id }) {
+                var query = FileWorkspaceSearch.parse(saved.queryText)
+                if let kind = saved.kindFilter { query.kinds.insert(kind) }
+                query.scopeID = saved.scopeID
+                base = FileWorkspaceSearch.filter(entries: catalog.entries, query: query, sort: sort)
+            } else {
+                base = []
+            }
+        case .cleanup, .receipts:
+            base = []
+        }
+
+        if !parsedQuery.isEmpty {
+            return FileWorkspaceSearch.filter(entries: base, query: parsedQuery, sort: sort)
+        }
+        return FileWorkspaceSearch.sorted(base, by: sort)
+    }
+
+    var selectedEntry: DiskFileEntry? {
+        guard let selectedEntryID else { return nil }
+        return catalog.entries.first { $0.id == selectedEntryID }
+    }
+
+    func quickSearchMatches(queryText: String, limit: Int = 25) -> (query: FileWorkspaceQuery, entries: [DiskFileEntry]) {
+        let query = FileWorkspaceSearch.parse(queryText)
+        let matches = query.isEmpty
+            ? Array(FileWorkspaceSearch.sorted(catalog.entries, by: .newestFirst).prefix(limit))
+            : Array(FileWorkspaceSearch.filter(entries: catalog.entries, query: query, sort: .newestFirst).prefix(limit))
+        return (query, matches)
+    }
+
+    // MARK: - Scopes & Fixture Selection
+
+    func toggleScope(_ scopeID: String) {
+        guard let index = scopes.firstIndex(where: { $0.id == scopeID }) else { return }
+        scopes[index].isEnabled.toggle()
+        persistState()
+        rescan()
+    }
+
+    func addCustomFolderScope() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Add Folder"
+        panel.message = "Choose a folder or fixture directory to include in Files & Clean Up."
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor [weak self] in
+                self?.registerCustomScope(url: url, exclusive: false)
+            }
+        }
+    }
+
+    func switchToSingleCustomFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Scan Folder Only"
+        panel.message = "Focus Files & Clean Up exclusively on this folder (useful for fixtures or external folders)."
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor [weak self] in
+                self?.registerCustomScope(url: url, exclusive: true)
+            }
+        }
+    }
+
+    func registerCustomScope(url: URL, exclusive: Bool) {
+        let custom = FileScope.custom(url: url)
+        if exclusive {
+            for index in scopes.indices {
+                scopes[index].isEnabled = false
+            }
+            includeStorageAndJunk = false
+        }
+        if let existing = scopes.firstIndex(where: { $0.rootPath == custom.rootPath }) {
+            scopes[existing].isEnabled = true
+        } else {
+            scopes.append(custom)
+        }
+        persistState()
+        rescan()
+    }
+
+    func removeCustomScope(_ scopeID: String) {
+        scopes.removeAll { $0.id == scopeID && $0.isCustom }
+        persistState()
+        rescan()
+    }
+
+    func restoreDefaultScopes() {
+        for index in scopes.indices {
+            scopes[index].isEnabled = !scopes[index].isCustom
+        }
+        includeStorageAndJunk = true
+        persistState()
+        rescan()
+    }
+
+    // MARK: - Pin Folders & Saved Searches
+
+    func pinSelectedEntryFolder() {
+        if let entry = selectedEntry {
+            togglePinFolder(path: entry.parentDirectory)
+            return
+        }
+        if case .pinnedFolder(let path) = selectedSection {
+            togglePinFolder(path: path)
+            return
+        }
+        chooseFolderToPin()
+    }
+
+    func chooseFolderToPin() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Pin Folder"
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor [weak self] in
+                self?.togglePinFolder(path: url.path)
+            }
+        }
+    }
+
+    func togglePinFolder(path: String) {
+        let normalized = FileWorkspacePaths.normalize(path)
+        if let index = pinnedFolders.firstIndex(where: { $0.path == normalized }) {
+            let removed = pinnedFolders.remove(at: index)
+            if case .pinnedFolder(let current) = selectedSection, current == removed.path {
+                selectedSection = .home
+            }
+            statusMessage = "Unpinned \(removed.displayName)."
+        } else {
+            let folder = PinnedFolder(path: normalized)
+            pinnedFolders.append(folder)
+            statusMessage = "Pinned \(folder.displayName)."
+        }
+        persistState()
+    }
+
+    func isFolderPinned(_ path: String) -> Bool {
+        let normalized = FileWorkspacePaths.normalize(path)
+        return pinnedFolders.contains { $0.path == normalized }
+    }
+
+    func saveCurrentSearch(name: String? = nil) {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let kindFilter: DiskFileKind?
+        if case .kind(let kind) = selectedSection {
+            kindFilter = kind
+        } else {
+            kindFilter = nil
+        }
+        let title = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = FileWorkspaceSavedQuery(
+            name: (title?.isEmpty == false ? title! : trimmed),
+            queryText: trimmed,
+            kindFilter: kindFilter
+        )
+        savedQueries.insert(saved, at: 0)
+        persistState()
+        statusMessage = "Saved query \"\(saved.name)\"."
+    }
+
+    func deleteSavedQuery(_ id: String) {
+        savedQueries.removeAll { $0.id == id }
+        if case .savedQuery(let current) = selectedSection, current == id {
+            selectedSection = .allFiles
+        }
+        persistState()
+    }
+
+    // MARK: - File Actions & Inspector Shortcuts
+
+    func openEntry(_ entry: DiskFileEntry) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: entry.path))
+    }
+
+    func revealInFinder(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    func quickLookSelected() {
+        guard let entry = selectedEntry else { return }
+        quickLook.present([URL(fileURLWithPath: entry.path)])
+    }
+
+    func copyTextFromSelected() {
+        guard let entry = selectedEntry else { return }
+        statusMessage = "Reading text from \(entry.name)…"
+        Task { [weak self] in
+            let text = await FileWorkspacePreviewLoader.extractText(from: entry)
+            guard let self else { return }
+            if let text, !text.isEmpty {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                self.statusMessage = "Copied text from \(entry.name)."
+            } else {
+                self.statusMessage = "No readable text found in \(entry.name)."
+            }
+        }
+    }
+
+    // MARK: - Explicit Opt-In Clean Up Confirmation & Undo
+
+    func toggleSelection(for item: CleanupItem) {
+        guard item.isEligible else { return }
+        if selectedCleanupItemIDs.contains(item.id) {
+            selectedCleanupItemIDs.remove(item.id)
+        } else {
+            selectedCleanupItemIDs.insert(item.id)
+        }
+    }
+
+    func selectAllEligible(in category: CleanupCategory) {
+        for item in cleanupReport.items(for: category) where item.isEligible {
+            selectedCleanupItemIDs.insert(item.id)
+        }
+    }
+
+    func clearSelection(in category: CleanupCategory) {
+        let ids = Set(cleanupReport.items(for: category).map(\.id))
+        selectedCleanupItemIDs.subtract(ids)
+    }
+
+    func selectedItems(in category: CleanupCategory) -> [CleanupItem] {
+        cleanupReport.items(for: category).filter { selectedCleanupItemIDs.contains($0.id) && $0.isEligible }
+    }
+
+    func prepareConfirmation(for category: CleanupCategory) {
+        let chosen = selectedItems(in: category)
+        guard !chosen.isEmpty else { return }
+        let keepers = Dictionary(uniqueKeysWithValues: cleanupReport.duplicateCohorts.map { ($0.id, $0.keeper) })
+        let context = makeLiveValidationContext(
+            selectedItems: chosen,
+            duplicateKeepersByCohortID: keepers
+        )
+        let validations = CleanupSafetyValidator.validateAll(items: chosen, context: context)
+        pendingConfirmation = CleanupConfirmationDraft(
+            category: category,
+            title: "Clean Up \(category.title)",
+            requestedItems: chosen,
+            validations: validations,
+            duplicateKeepersByCohortID: keepers
+        )
+    }
+
+    func prepareUninstallConfirmation(for plan: AppUninstallPlan, selectedItemIDs: Set<String>) {
+        let chosen = plan.allItems.filter { selectedItemIDs.contains($0.id) && $0.isEligible }
+        guard !chosen.isEmpty else { return }
+        let context = makeLiveValidationContext(selectedItems: chosen, duplicateKeepersByCohortID: [:])
+        let validations = CleanupSafetyValidator.validateAll(items: chosen, context: context)
+        pendingConfirmation = CleanupConfirmationDraft(
+            category: .appUninstall,
+            title: "Uninstall \(plan.appName)",
+            requestedItems: chosen,
+            validations: validations,
+            duplicateKeepersByCohortID: [:]
+        )
+    }
+
+    func confirmPendingCleanup() {
+        guard let draft = pendingConfirmation else { return }
+        pendingConfirmation = nil
+        let context = makeLiveValidationContext(
+            selectedItems: draft.allowedItems,
+            duplicateKeepersByCohortID: draft.duplicateKeepersByCohortID
+        )
+        do {
+            let receipt = try executor.executeConfirmed(
+                items: draft.allowedItems,
+                category: draft.category,
+                title: draft.title,
+                context: context
+            )
+            loadReceipts()
+            lastUndoableReceiptID = receipt.restorableCount > 0 ? receipt.id : nil
+            let moved = receipt.movedCount
+            let blocked = receipt.items.filter { $0.status == .blocked }.count
+            let bytes = Format.bytes(receipt.movedBytes)
+            if blocked > 0 {
+                statusMessage = "Moved \(moved) item(s) (\(bytes)); \(blocked) skipped by live safety checks."
+            } else {
+                statusMessage = "Moved \(moved) item(s) (\(bytes)). Reversible from Receipts & Holding."
+            }
+            selectedCleanupItemIDs = []
+            rescan()
+        } catch {
+            statusMessage = "Cleanup failed: \(error.localizedDescription)"
+        }
+    }
+
+    func restoreReceipt(_ receiptID: String, itemIDs: Set<String>? = nil) {
+        do {
+            let outcome = try executor.restore(
+                receiptID: receiptID,
+                itemIDs: itemIDs,
+                conflictPolicy: .allocateUniqueName
+            )
+            loadReceipts()
+            let totalRestored = outcome.restoredCount + outcome.renamedCount
+            if outcome.renamedCount > 0 {
+                statusMessage = "Restored \(totalRestored) item(s) (\(outcome.renamedCount) renamed to avoid overwriting)."
+            } else if totalRestored > 0 {
+                statusMessage = "Put back \(totalRestored) item(s) to original location."
+            } else if outcome.failedCount > 0 {
+                statusMessage = "Could not restore \(outcome.failedCount) item(s) (missing from Trash or Holding)."
+            } else {
+                statusMessage = "Items were already restored."
+            }
+            if lastUndoableReceiptID == receiptID, outcome.receipt.restorableCount == 0 {
+                lastUndoableReceiptID = nil
+            }
+            rescan()
+        } catch {
+            statusMessage = "Restore failed: \(error.localizedDescription)"
+        }
+    }
+
+    func undoLastCleanup() {
+        guard let receiptID = lastUndoableReceiptID else { return }
+        restoreReceipt(receiptID)
+    }
+
+    var restorableReceiptItemCount: Int {
+        receipts.reduce(0) { $0 + $1.restorableCount }
+    }
+
+    var expiredHoldingEntries: [(receipt: CleanupReceipt, item: CleanupReceiptItem)] {
+        executor.expiredHoldingItems(in: receipts)
+    }
+
+    func prepareExpiredHoldingTrashConfirmation(receiptID: String? = nil, itemIDs: Set<String>? = nil) {
+        let expired = expiredHoldingEntries.filter { pair in
+            if let receiptID, pair.receipt.id != receiptID { return false }
+            if let itemIDs, !itemIDs.contains(pair.item.id) { return false }
+            return true
+        }
+        guard !expired.isEmpty else { return }
+        var grouped: [String: [CleanupReceiptItem]] = [:]
+        for pair in expired {
+            grouped[pair.receipt.id, default: []].append(pair.item)
+        }
+        pendingExpiredHoldingConfirmation = ExpiredHoldingConfirmationDraft(itemsByReceiptID: grouped)
+    }
+
+    func confirmMoveExpiredHoldingToTrash() {
+        guard let draft = pendingExpiredHoldingConfirmation else { return }
+        pendingExpiredHoldingConfirmation = nil
+        var movedCount = 0
+        do {
+            for (receiptID, items) in draft.itemsByReceiptID {
+                let updated = try executor.moveExpiredHoldingItemsToTrash(
+                    receiptID: receiptID,
+                    itemIDs: Set(items.map(\.id))
+                )
+                movedCount += updated.items.filter { items.map(\.id).contains($0.id) && $0.disposition == .trash }.count
+            }
+            loadReceipts()
+            statusMessage = "Moved \(movedCount) expired held item(s) to Trash. Put Back remains available while in Trash."
+        } catch {
+            loadReceipts()
+            statusMessage = "Moving expired held items failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Live Safety & Persistence
+
+    private func makeLiveValidationContext(
+        selectedItems: [CleanupItem],
+        duplicateKeepersByCohortID: [String: CleanupItem]
+    ) -> CleanupValidationContext {
+        var approvedRoots = scopes.filter(\.isEnabled).map(\.rootPath)
+        approvedRoots.append(contentsOf: selectedItems.map(\.approvedRootPath))
+        let hiddenState = loadHiddenMediaState()
+        let hiddenPaths: Set<String>
+        let hiddenUnavailable: Bool
+        switch hiddenState {
+        case .absent:
+            hiddenPaths = []
+            hiddenUnavailable = false
+        case .loaded(let paths):
+            hiddenPaths = paths
+            hiddenUnavailable = false
+        case .unreadable:
+            hiddenPaths = []
+            hiddenUnavailable = true
+        }
+        return CleanupValidationContext(
+            homeDirectory: homeDirectory,
+            approvedRoots: Array(Set(approvedRoots)),
+            hiddenFilePaths: hiddenPaths,
+            hiddenIndexUnavailable: hiddenUnavailable,
+            runningApps: captureRunningApps(),
+            duplicateKeepersByCohortID: duplicateKeepersByCohortID,
+            selectedItemPaths: Set(selectedItems.map(\.path)),
+            verifyModificationDrift: true
+        )
+    }
+
+    private func loadHiddenMediaState() -> HiddenMediaLoadResult {
+        HiddenMediaIndexReader.loadHiddenPaths(homeDirectory: homeDirectory)
+    }
+
+    private func captureRunningApps() -> RunningAppSnapshot {
+        var bundleIDs: Set<String> = []
+        var execPaths: Set<String> = []
+        var namesByBundleID: [String: String] = [:]
+        var names: Set<String> = []
+
+        for app in NSWorkspace.shared.runningApplications {
+            if let bid = app.bundleIdentifier, !bid.isEmpty {
+                bundleIDs.insert(bid)
+                if let name = app.localizedName, !name.isEmpty {
+                    namesByBundleID[bid] = name
+                }
+            }
+            if let name = app.localizedName, !name.isEmpty {
+                names.insert(name)
+            }
+            if let url = app.bundleURL {
+                execPaths.insert(url.path)
+            }
+            if let execURL = app.executableURL {
+                execPaths.insert(execURL.path)
+            }
+        }
+        return RunningAppSnapshot(
+            bundleIdentifiers: bundleIDs,
+            executablePaths: execPaths,
+            appNamesByBundleID: namesByBundleID,
+            appNames: names
+        )
+    }
+
+    private func loadPersistedState() {
+        let persisted = stateStore.load()
+        let disabled = Set(persisted.disabledScopeIDs)
+        var built = FileScope.defaultUserScopes(homeDirectory: homeDirectory)
+        for index in built.indices {
+            if disabled.contains(built[index].id) {
+                built[index].isEnabled = false
+            }
+        }
+        for custom in persisted.customScopes {
+            if !built.contains(where: { $0.rootPath == custom.rootPath }) {
+                var item = custom
+                item.isEnabled = !disabled.contains(custom.id)
+                built.append(item)
+            }
+        }
+        scopes = built
+        savedQueries = persisted.savedQueries
+        pinnedFolders = persisted.pinnedFolders
+    }
+
+    private func persistState() {
+        let state = FileWorkspacePersistedState(
+            savedQueries: savedQueries,
+            pinnedFolders: pinnedFolders,
+            customScopes: scopes.filter(\.isCustom),
+            disabledScopeIDs: scopes.filter { !$0.isEnabled }.map(\.id)
+        )
+        try? stateStore.save(state)
+    }
+
+    private func loadReceipts() {
+        receipts = (try? CleanupReceiptStore.defaultStore(homeDirectory: homeDirectory).loadAll()) ?? []
+    }
+}
